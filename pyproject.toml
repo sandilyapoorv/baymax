@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "baymax-ai"
+version = "1.0.0"
+description = "Baymax ♥ — made by Apoorv Sandilya. Local-first autonomous terminal coding agent & Baymax Engine."
+authors = [{ name = "Apoorv Sandilya" }]
+license = { text = "MIT" }
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27",
+    "prompt-toolkit>=3.0",
+    "rich>=13.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/sandilyapoorv/baymax"
+Repository = "https://github.com/sandilyapoorv/baymax"
+
+[project.scripts]
+baymax = "local_ai.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

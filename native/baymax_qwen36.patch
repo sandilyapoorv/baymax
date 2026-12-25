@@ -1,0 +1,2843 @@
+diff --git a/c/baymax_head.h b/c/baymax_head.h
+new file mode 100644
+index 0000000..d6e220c
+--- /dev/null
++++ b/c/baymax_head.h
+@@ -0,0 +1,270 @@
++/* baymax_head.h -- Native < 0.1 ms Laya-style conformal decision head over
++ * Baymax's 35B MoE final-normed hidden state inside qwen36.c.
++ *
++ * Binary format ("BMHD" v1):
++ *   Header (20 B): magic[4]="BMHD", version(u32)=1, hidden_dim(u32), flags(u32), n_heads(u32)
++ *   Per head:
++ *     name[32], n_classes(u32), temperature(f32), q_hat(f32),
++ *     labels[16][32], bias[16](f32), W[n_classes * hidden_dim](f32, row-major)
++ */
++#ifndef COLI_BAYMAX_HEAD_H
++#define COLI_BAYMAX_HEAD_H
++
++#include <math.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "decide_serve.h"
++
++#define BAYMAX_HEAD_MAGIC "BMHD"
++#define BAYMAX_HEAD_MAX_HEADS 8
++#define BAYMAX_HEAD_MAX_CLASSES 16
++#define BAYMAX_HEAD_NAME_CAP 32
++
++typedef struct {
++    char name[BAYMAX_HEAD_NAME_CAP];
++    int n_classes;
++    float temperature;
++    float q_hat;
++    char labels[BAYMAX_HEAD_MAX_CLASSES][BAYMAX_HEAD_NAME_CAP];
++    float bias[BAYMAX_HEAD_MAX_CLASSES];
++    float *W; /* [n_classes * hidden_dim] */
++} BaymaxHeadLayer;
++
++typedef struct {
++    int loaded;
++    int hidden_dim;
++    uint32_t flags; /* bit 0: L2-normalize hidden vector before projection */
++    int n_heads;
++    BaymaxHeadLayer heads[BAYMAX_HEAD_MAX_HEADS];
++} BaymaxDecisionHead;
++
++static void baymax_head_free(BaymaxDecisionHead *h) {
++    if (!h) return;
++    for (int i = 0; i < h->n_heads; i++) {
++        free(h->heads[i].W);
++        h->heads[i].W = NULL;
++    }
++    memset(h, 0, sizeof(*h));
++}
++
++static int baymax_head_load(BaymaxDecisionHead *h, const char *path, int expected_hidden) {
++    if (!h || !path || !*path) return 0;
++    baymax_head_free(h);
++    FILE *f = fopen(path, "rb");
++    if (!f) return 0;
++    char magic[4] = {0};
++    uint32_t hdr[4] = {0};
++    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, BAYMAX_HEAD_MAGIC, 4) != 0 ||
++        fread(hdr, sizeof(uint32_t), 4, f) != 4) {
++        fclose(f);
++        return 0;
++    }
++    uint32_t ver = hdr[0], d = hdr[1], flags = hdr[2], nh = hdr[3];
++    if (ver != 1 || (int)d != expected_hidden || nh < 1 || nh > BAYMAX_HEAD_MAX_HEADS) {
++        fprintf(stderr, "[baymax-head] ignoring %s (ver=%u dim=%u expected=%d heads=%u)\n",
++                path, ver, d, expected_hidden, nh);
++        fclose(f);
++        return 0;
++    }
++    h->hidden_dim = (int)d;
++    h->flags = flags;
++    h->n_heads = (int)nh;
++    for (int i = 0; i < (int)nh; i++) {
++        BaymaxHeadLayer *l = &h->heads[i];
++        uint32_t nc = 0;
++        float params[2] = {1.0f, 0.7f};
++        if (fread(l->name, 1, BAYMAX_HEAD_NAME_CAP, f) != BAYMAX_HEAD_NAME_CAP ||
++            fread(&nc, sizeof(uint32_t), 1, f) != 1 ||
++            fread(params, sizeof(float), 2, f) != 2 ||
++            fread(l->labels, 1, BAYMAX_HEAD_MAX_CLASSES * BAYMAX_HEAD_NAME_CAP, f) != BAYMAX_HEAD_MAX_CLASSES * BAYMAX_HEAD_NAME_CAP ||
++            fread(l->bias, sizeof(float), BAYMAX_HEAD_MAX_CLASSES, f) != BAYMAX_HEAD_MAX_CLASSES) {
++            fclose(f);
++            baymax_head_free(h);
++            return 0;
++        }
++        l->name[BAYMAX_HEAD_NAME_CAP - 1] = 0;
++        if (nc < 2 || nc > BAYMAX_HEAD_MAX_CLASSES) {
++            fclose(f);
++            baymax_head_free(h);
++            return 0;
++        }
++        l->n_classes = (int)nc;
++        float t = params[0];
++        if (!(t >= 0.5f && t <= 5.0f)) t = (t < 0.5f) ? 0.5f : 5.0f;
++        l->temperature = t;
++        l->q_hat = (params[1] > 0.05f && params[1] < 0.999f) ? params[1] : 0.70f;
++        size_t wcount = (size_t)l->n_classes * (size_t)d;
++        l->W = (float *)malloc(wcount * sizeof(float));
++        if (!l->W || fread(l->W, sizeof(float), wcount, f) != wcount) {
++            fclose(f);
++            baymax_head_free(h);
++            return 0;
++        }
++        for (int c = 0; c < BAYMAX_HEAD_MAX_CLASSES; c++) l->labels[c][BAYMAX_HEAD_NAME_CAP - 1] = 0;
++    }
++    fclose(f);
++    h->loaded = 1;
++    return 1;
++}
++
++typedef struct {
++    char *data;
++    size_t len, cap;
++    int err;
++} BaymaxJsonBuf;
++
++static void bjb_append(BaymaxJsonBuf *b, const char *s, size_t n) {
++    if (b->err || n == 0) return;
++    if (b->len + n + 1 > b->cap) {
++        size_t nc = b->cap ? b->cap * 2 : 2048;
++        while (nc < b->len + n + 1) nc *= 2;
++        char *g = (char *)realloc(b->data, nc);
++        if (!g) { b->err = 1; return; }
++        b->data = g;
++        b->cap = nc;
++    }
++    memcpy(b->data + b->len, s, n);
++    b->len += n;
++    b->data[b->len] = 0;
++}
++
++static void bjb_printf(BaymaxJsonBuf *b, const char *fmt, ...) {
++    char tmp[512];
++    va_list ap;
++    va_start(ap, fmt);
++    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
++    va_end(ap);
++    if (n > 0 && (size_t)n < sizeof(tmp)) {
++        bjb_append(b, tmp, (size_t)n);
++    } else if (n > 0) {
++        char *dyn = (char *)malloc((size_t)n + 1);
++        if (!dyn) { b->err = 1; return; }
++        va_start(ap, fmt);
++        vsnprintf(dyn, (size_t)n + 1, fmt, ap);
++        va_end(ap);
++        bjb_append(b, dyn, (size_t)n);
++        free(dyn);
++    }
++}
++
++static void bjb_str(BaymaxJsonBuf *b, const char *s) {
++    bjb_append(b, "\"", 1);
++    for (const unsigned char *p = (const unsigned char *)s; p && *p; p++) {
++        if (*p == '"' || *p == '\\') { bjb_append(b, "\\", 1); bjb_append(b, (const char *)p, 1); }
++        else if (*p >= 0x20) bjb_append(b, (const char *)p, 1);
++    }
++    bjb_append(b, "\"", 1);
++}
++
++static char *baymax_head_eval_json(
++    const BaymaxDecisionHead *h,
++    const float *hidden,
++    int hidden_dim,
++    double backbone_ms,
++    int prompt_tokens,
++    int reused_tokens,
++    int dump_hidden,
++    size_t *out_len
++) {
++    BaymaxJsonBuf jb = {0};
++    double t0 = decide_now_ms();
++    float norm_scale = 1.0f;
++    if (h->loaded && (h->flags & 1u) && hidden && hidden_dim > 0) {
++        double ss = 0.0;
++        for (int j = 0; j < hidden_dim; j++) ss += (double)hidden[j] * (double)hidden[j];
++        norm_scale = (float)(1.0 / sqrt(ss + 1e-8));
++    }
++
++    bjb_printf(&jb, "{\"ok\":true,\"head_loaded\":%s,\"hidden_dim\":%d,\"backbone_ms\":%.3f,"
++                    "\"prompt_tokens\":%d,\"reused_tokens\":%d,\"new_tokens\":%d,",
++               h->loaded ? "true" : "false", hidden_dim, backbone_ms,
++               prompt_tokens, reused_tokens, prompt_tokens - reused_tokens);
++
++    BaymaxJsonBuf ans = {0};
++    bjb_append(&ans, "\"answers\":{", 11);
++    if (h->loaded && hidden && hidden_dim == h->hidden_dim) {
++        for (int i = 0; i < h->n_heads; i++) {
++            const BaymaxHeadLayer *l = &h->heads[i];
++            double logits[BAYMAX_HEAD_MAX_CLASSES];
++            double probs[BAYMAX_HEAD_MAX_CLASSES];
++            int K = l->n_classes;
++            double max_z = -1e30;
++            for (int k = 0; k < K; k++) {
++                const float *w = l->W + (size_t)k * (size_t)hidden_dim;
++                double acc = 0.0;
++                for (int j = 0; j < hidden_dim; j++) acc += (double)w[j] * (double)hidden[j];
++                double z = (acc * (double)norm_scale + (double)l->bias[k]) / (double)l->temperature;
++                logits[k] = z;
++                if (z > max_z) max_z = z;
++            }
++            double sum_e = 0.0;
++            int best_k = 0;
++            for (int k = 0; k < K; k++) {
++                probs[k] = exp(logits[k] - max_z);
++                sum_e += probs[k];
++            }
++            double best_p = -1.0;
++            for (int k = 0; k < K; k++) {
++                probs[k] /= (sum_e > 0.0 ? sum_e : 1.0);
++                if (probs[k] > best_p) { best_p = probs[k]; best_k = k; }
++            }
++            double conf = (K > 1) ? (K * best_p - 1.0) / (double)(K - 1) : 1.0;
++            if (conf < 0.0) conf = 0.0;
++            double cut = 1.0 - (double)l->q_hat;
++            int in_set[BAYMAX_HEAD_MAX_CLASSES];
++            int set_n = 0;
++            for (int k = 0; k < K; k++) {
++                if (probs[k] >= cut) { in_set[set_n++] = k; }
++            }
++            if (set_n == 0) in_set[set_n++] = best_k;
++            int abstain = (set_n != 1);
++
++            if (i > 0) bjb_append(&ans, ",", 1);
++            bjb_str(&ans, l->name);
++            bjb_append(&ans, ":{", 2);
++            bjb_append(&ans, "\"choice\":", 9);
++            bjb_str(&ans, l->labels[best_k]);
++            bjb_printf(&ans, ",\"confidence\":%.4f,\"abstain\":%s,\"route\":%s,\"probabilities\":{",
++                       conf, abstain ? "true" : "false", abstain ? "\"review\"" : "\"auto\"");
++            for (int k = 0; k < K; k++) {
++                if (k > 0) bjb_append(&ans, ",", 1);
++                bjb_str(&ans, l->labels[k]);
++                bjb_printf(&ans, ":%.4f", probs[k]);
++            }
++            bjb_append(&ans, "},\"prediction_set\":[", 20);
++            for (int s = 0; s < set_n; s++) {
++                if (s > 0) bjb_append(&ans, ",", 1);
++                bjb_str(&ans, l->labels[in_set[s]]);
++            }
++            bjb_append(&ans, "]}", 2);
++        }
++    }
++    bjb_append(&ans, "}", 1);
++    double head_ms = decide_now_ms() - t0;
++
++    bjb_printf(&jb, "\"head_ms\":%.4f,", head_ms);
++    if (ans.data) bjb_append(&jb, ans.data, ans.len);
++    free(ans.data);
++
++    if (dump_hidden && hidden && hidden_dim > 0) {
++        bjb_append(&jb, ",\"hidden_f32\":[", 15);
++        for (int j = 0; j < hidden_dim; j++) {
++            if (j > 0) bjb_append(&jb, ",", 1);
++            bjb_printf(&jb, "%.6g", (double)hidden[j]);
++        }
++        bjb_append(&jb, "]", 1);
++    }
++    bjb_append(&jb, "}", 1);
++    if (jb.err) {
++        free(jb.data);
++        if (out_len) *out_len = 0;
++        return NULL;
++    }
++    if (out_len) *out_len = jb.len;
++    return jb.data;
++}
++
++#endif /* COLI_BAYMAX_HEAD_H */
+diff --git a/c/coli_env.h b/c/coli_env.h
+index c2336f5..3b14f9d 100644
+--- a/c/coli_env.h
++++ b/c/coli_env.h
+@@ -828,8 +828,8 @@ static const ColiEnvVar coli_env_table[] = {
+     {"NUCLEUS",                          CE_FLOAT , CE_COLIBRI | CE_OLMOE                           , 0             , NULL},
+     {"N_NEW",                            CE_STR   , CE_QWEN | CE_QWEN38                             , 0             , NULL},
+     {"OMP_NUM_THREADS", CE_STR, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
+-    {"OMP_PLACES", CE_STR, CE_GLM53 | CE_DSV41, 0, NULL},
+-    {"OMP_PROC_BIND", CE_STR, CE_GLM53 | CE_DSV41, 0, NULL},
++    {"OMP_PLACES", CE_STR, CE_GLM53 | CE_DSV41 | CE_QWEN38, 0, NULL},
++    {"OMP_PROC_BIND", CE_STR, CE_GLM53 | CE_DSV41 | CE_QWEN38, 0, NULL},
+     {"OPENAI",                           CE_STR   , CE_QWEN | CE_QWEN38                             , 0             , NULL},
+     {"ORACLE_STRICT", CE_BOOL, CE_COLIBRI, 0, NULL},
+     {"ORACLE_TF_MAX_MISMATCHES",          CE_INT   , CE_COLIBRI | CE_QWEN, 0             , NULL},
+@@ -854,9 +854,13 @@ static const ColiEnvVar coli_env_table[] = {
+     {"PREFETCH",                         CE_INT   , CE_COLIBRI                                      , 0             , NULL},
+     {"PROF",                             CE_INT   , CE_COLIBRI                                      , 0             , NULL},
+     {"PROMPT",                           CE_STR   , CE_ALL | CE_COLIBRI, CE_LAUNCHER             , NULL},
++    {"Q36_BAYMAX_HEAD",                  CE_PATH  , CE_QWEN                                         , 0             , NULL},
+     {"Q36_CODES_GB", CE_FLOAT, CE_QWEN, 0, NULL},
++    {"Q36_CPU_SEGMENT",                  CE_BOOL  , CE_QWEN                                         , 0             , NULL},
++    {"Q36_DIRECT",                       CE_BOOL  , CE_QWEN                                         , 0             , NULL},
+     {"Q36_DN_GPU", CE_STR, CE_QWEN, 0, NULL},
+     {"Q36_EOS",                          CE_STR   , CE_QWEN                                         , 0             , NULL},
++    {"Q36_EVICT",                        CE_STR   , CE_QWEN                                         , 0             , NULL},
+     {"Q36_GGUF_ROPE_PERM", CE_INT, CE_QWEN, 0, NULL},
+     {"Q36_GGUF_STAGE_KB", CE_INT, CE_QWEN, 0, NULL},
+     {"Q36_ILV16", CE_STR, CE_QWEN, 0, NULL},
+@@ -864,7 +868,12 @@ static const ColiEnvVar coli_env_table[] = {
+     {"Q36_KV", CE_STR, CE_QWEN, 0, NULL},
+     {"Q36_KV_RING", CE_STR, CE_QWEN, 0, NULL},
+     {"Q36_KV_RING_SPARE", CE_INT, CE_QWEN, 0, NULL},
++    {"Q36_LAYER_CAPS_FILE",              CE_STR   , CE_QWEN                                         , 0             , NULL},
++    {"Q36_LAYER_STATS_FILE",             CE_STR   , CE_QWEN                                         , 0             , NULL},
+     {"Q36_MAXT",                         CE_STR   , CE_QWEN                                         , 0             , NULL},
++    {"Q36_MISS_DROP_W",                  CE_FLOAT , CE_QWEN                                         , 0             , NULL},
++    {"Q36_MISS_MAX_PER_TOK",             CE_INT   , CE_QWEN                                         , 0             , NULL},
++    {"Q36_MISS_MIN_KEEP",                CE_INT   , CE_QWEN                                         , 0             , NULL},
+     {"Q36_MMPROJ", CE_STR, CE_QWEN, 0, NULL},
+     {"Q36_MTP", CE_STR, CE_QWEN, 0, NULL},
+     {"Q36_MTP_DMOE", CE_STR, CE_QWEN, 0, NULL},
+@@ -878,6 +887,8 @@ static const ColiEnvVar coli_env_table[] = {
+     {"Q36_MTP_VOCAB_IDS", CE_STR, CE_QWEN, 0, NULL},
+     {"Q36_MUX_ROWS", CE_INT, CE_QWEN, 0, NULL},
+     {"Q36_OFFER_SHEXP", CE_STR, CE_QWEN, 0, NULL},
++    {"Q36_PARENT_DEATH_SIG", CE_INT, CE_QWEN, 0, NULL},
++    {"Q36_PIN_FILE",                     CE_STR   , CE_QWEN                                         , 0             , NULL},
+     {"Q36_PRELOAD", CE_INT, CE_QWEN, 0, NULL},
+     {"Q36_PRELOAD_THREADS", CE_INT, CE_QWEN, 0, NULL},
+     {"Q36_VIS_DUMP", CE_STR, CE_QWEN, 0, NULL},
+@@ -885,6 +896,7 @@ static const ColiEnvVar coli_env_table[] = {
+     {"Q38_ACT_DUMP", CE_STR, CE_QWEN38, 0, NULL},
+     {"Q38_ACT_DUMP_LAYERS", CE_STR, CE_QWEN38, 0, NULL},
+     {"Q38_ACT_STATS", CE_STR, CE_QWEN38, 0, NULL},
++    {"Q38_CPU_SEGMENT",                  CE_BOOL  , CE_QWEN38                                      , 0             , NULL},
+     {"Q38_DIRECT",                       CE_BOOL  , CE_QWEN38                                      , 0             , NULL},
+     {"Q38_DN_GPU", CE_STR, CE_QWEN38, 0, NULL},
+     {"Q38_DRAFT_HEAD", CE_STR, CE_QWEN38, 0, NULL},
+diff --git a/c/gguf.h b/c/gguf.h
+index 08ae3ff..f67ac5e 100644
+--- a/c/gguf.h
++++ b/c/gguf.h
+@@ -426,14 +426,23 @@ static int gguf_read(const gguf_ctx *g, const gguf_tensor *t, void *dst, int64_t
+ #define GGUF_DIRECT_ALIGN 4096
+ static int gguf_read_direct(const gguf_ctx *g, const gguf_tensor *t, void *dst, int64_t off, int64_t n) {
+ #if defined(O_DIRECT) && !defined(_WIN32)
++    static _Thread_local void *tl_dir_buf = NULL;
++    static _Thread_local size_t tl_dir_cap = 0;
+     if (off < 0 || n < 0 || off > t->nbytes || n > t->nbytes - off) return -1;
+     const int fd = g->dfds && t->file < g->n_files ? g->dfds[t->file] : -1;
+     if (fd < 0 || n == 0) return gguf_read(g, t, dst, off, n);
+     const uint64_t pos = t->off + (uint64_t)off;
+     const uint64_t a0 = pos & ~(uint64_t)(GGUF_DIRECT_ALIGN - 1);
+     const uint64_t a1 = (pos + (uint64_t)n + GGUF_DIRECT_ALIGN - 1) & ~(uint64_t)(GGUF_DIRECT_ALIGN - 1);
+-    void *buf = NULL;
+-    if (posix_memalign(&buf, GGUF_DIRECT_ALIGN, (size_t)(a1 - a0)) != 0 || !buf) return gguf_read(g, t, dst, off, n);
++    const size_t need = (size_t)(a1 - a0);
++    if (need > tl_dir_cap) {
++        void *nb = NULL;
++        if (posix_memalign(&nb, GGUF_DIRECT_ALIGN, need) != 0 || !nb) return gguf_read(g, t, dst, off, n);
++        free(tl_dir_buf);
++        tl_dir_buf = nb;
++        tl_dir_cap = need;
++    }
++    void *buf = tl_dir_buf;
+     uint64_t got = 0;
+     while (a0 + got < a1) {
+         size_t want = (size_t)(a1 - a0 - got); if (want > (1u << 30)) want = 1u << 30;
+@@ -443,9 +452,8 @@ static int gguf_read_direct(const gguf_ctx *g, const gguf_tensor *t, void *dst,
+         got += (uint64_t)r;
+         if ((uint64_t)r % GGUF_DIRECT_ALIGN) break;
+     }
+-    if (got < pos + (uint64_t)n - a0) { free(buf); return gguf_read(g, t, dst, off, n); }
++    if (got < pos + (uint64_t)n - a0) return gguf_read(g, t, dst, off, n);
+     memcpy(dst, (uint8_t *)buf + (pos - a0), (size_t)n);
+-    free(buf);
+     return 0;
+ #else
+     return gguf_read(g, t, dst, off, n);
+diff --git a/c/kv_q8.h b/c/kv_q8.h
+new file mode 100644
+index 0000000..30c631a
+--- /dev/null
++++ b/c/kv_q8.h
+@@ -0,0 +1,293 @@
++/* kv_q8.h -- symmetric per-row int8 KV cache (Q36_KV=q8):
++ * Cuts KV cache RAM in half vs float16 (~260 bytes vs 512 bytes for head_dim=256)
++ * so 64K context fits comfortably in ~0.64 GiB with zero LUT indirection.
++ * Row byte layout: [float scale (4 bytes)] [int8_t q[n] (n bytes)]. */
++#ifndef COLI_KV_Q8_H
++#define COLI_KV_Q8_H
++
++#include <math.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include "matmul_f32.h"
++
++#if defined(__AVX2__) && defined(__FMA__)
++#include <immintrin.h>
++#define KVQ8_AVX2 1
++#endif
++
++static inline size_t kvq8_row_bytes(int n) {
++    return sizeof(float) + (size_t)n;
++}
++
++static inline void kvq8_pack(uint8_t *dst_row, const float *src, int n) {
++    float amax = 0.f;
++    int i = 0;
++#ifdef KVQ8_AVX2
++    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
++    __m256 vmax = _mm256_setzero_ps();
++    for (; i + 8 <= n; i += 8)
++        vmax = _mm256_max_ps(vmax, _mm256_and_ps(_mm256_loadu_ps(src + i), abs_mask));
++    float tmp[8];
++    _mm256_storeu_ps(tmp, vmax);
++    for (int k = 0; k < 8; k++) if (tmp[k] > amax) amax = tmp[k];
++#endif
++    for (; i < n; i++) {
++        float a = fabsf(src[i]);
++        if (a > amax) amax = a;
++    }
++    int8_t *q = (int8_t *)(dst_row + sizeof(float));
++    if (!(amax > 1e-35f) || amax > 3.4e38f) {
++        float zero = 0.f;
++        memcpy(dst_row, &zero, sizeof(float));
++        memset(q, 0, (size_t)n);
++        return;
++    }
++    float scale = amax / 127.0f;
++    float inv = 127.0f / amax;
++    memcpy(dst_row, &scale, sizeof(float));
++    i = 0;
++#ifdef KVQ8_AVX2
++    const __m256 vinv = _mm256_set1_ps(inv);
++    const __m256i vmin = _mm256_set1_epi32(-127);
++    const __m256i vmaxi = _mm256_set1_epi32(127);
++    for (; i + 16 <= n; i += 16) {
++        __m256i r0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(src + i), vinv));
++        __m256i r1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(src + i + 8), vinv));
++        r0 = _mm256_max_epi32(vmin, _mm256_min_epi32(vmaxi, r0));
++        r1 = _mm256_max_epi32(vmin, _mm256_min_epi32(vmaxi, r1));
++        __m256i p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(r0, r1), 0xD8);
++        __m128i out8 = _mm_packs_epi16(_mm256_castsi256_si128(p16), _mm256_extracti128_si256(p16, 1));
++        _mm_storeu_si128((__m128i *)(q + i), out8);
++    }
++#endif
++    for (; i < n; i++) {
++        int v = (int)lrintf(src[i] * inv);
++        if (v > 127) v = 127;
++        else if (v < -127) v = -127;
++        q[i] = (int8_t)v;
++    }
++}
++
++static inline void kvq8_unpack(float *dst, const uint8_t *src_row, int n) {
++    float scale = 0.f;
++    memcpy(&scale, src_row, sizeof(float));
++    if (scale == 0.f) {
++        memset(dst, 0, (size_t)n * sizeof(float));
++        return;
++    }
++    const int8_t *q = (const int8_t *)(src_row + sizeof(float));
++    int i = 0;
++#ifdef KVQ8_AVX2
++    const __m256 vs = _mm256_set1_ps(scale);
++    for (; i + 16 <= n; i += 16) {
++        __m128i v16 = _mm_loadu_si128((const __m128i *)(q + i));
++        __m256 w0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v16)), vs);
++        __m256 w1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v16, 8))), vs);
++        _mm256_storeu_ps(dst + i, w0);
++        _mm256_storeu_ps(dst + i + 8, w1);
++    }
++#endif
++    for (; i < n; i++) dst[i] = (float)q[i] * scale;
++}
++
++static inline void kvq8_round_rows(float *buf, int n_rows, int kvd) {
++    if (n_rows <= 0 || kvd <= 0) return;
++    uint8_t stack_row[sizeof(float) + 2048];
++    uint8_t *tmp = (size_t)kvd <= 2048 ? stack_row : (uint8_t *)malloc(kvq8_row_bytes(kvd));
++    if (!tmp) return;
++    for (int r = 0; r < n_rows; r++) {
++        float *row = buf + (int64_t)r * kvd;
++        kvq8_pack(tmp, row, kvd);
++        kvq8_unpack(row, tmp, kvd);
++    }
++    if (tmp != stack_row) free(tmp);
++}
++
++static inline float kvq8_dot_lanes(const float *x, const uint8_t *row, int n) {
++    float scale = 0.f;
++    memcpy(&scale, row, sizeof(float));
++    if (scale == 0.f) return 0.f;
++    const int8_t *q = (const int8_t *)(row + sizeof(float));
++    int i = 0;
++    float sum = 0.f;
++#ifdef KVQ8_AVX2
++    __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps();
++    for (; i + 16 <= n; i += 16) {
++        __m128i v16 = _mm_loadu_si128((const __m128i *)(q + i));
++        __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v16));
++        __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v16, 8)));
++        c0 = _mm256_fmadd_ps(_mm256_loadu_ps(x + i), w0, c0);
++        c1 = _mm256_fmadd_ps(_mm256_loadu_ps(x + i + 8), w1, c1);
++    }
++    __m256 cs = _mm256_add_ps(c0, c1);
++    float lanes[8];
++    _mm256_storeu_ps(lanes, cs);
++    for (int k = 0; k < 8; k++) sum += lanes[k];
++#endif
++    for (; i < n; i++) sum = MATMUL_F32_MADD(sum, x[i], (float)q[i]);
++    return sum * scale;
++}
++
++static inline void kvq8_dot_lanes_x2(float out[2], const float *x0, const float *x1, const uint8_t *row, int n) {
++    float scale = 0.f;
++    memcpy(&scale, row, sizeof(float));
++    if (scale == 0.f) {
++        out[0] = 0.f;
++        out[1] = 0.f;
++        return;
++    }
++    const int8_t *q = (const int8_t *)(row + sizeof(float));
++    int i = 0;
++    float s0 = 0.f, s1 = 0.f;
++#ifdef KVQ8_AVX2
++    __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps();
++    __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps();
++    for (; i + 16 <= n; i += 16) {
++        __m128i v16 = _mm_loadu_si128((const __m128i *)(q + i));
++        __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v16));
++        __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v16, 8)));
++        c0 = _mm256_fmadd_ps(_mm256_loadu_ps(x0 + i), w0, c0);
++        c1 = _mm256_fmadd_ps(_mm256_loadu_ps(x0 + i + 8), w1, c1);
++        d0 = _mm256_fmadd_ps(_mm256_loadu_ps(x1 + i), w0, d0);
++        d1 = _mm256_fmadd_ps(_mm256_loadu_ps(x1 + i + 8), w1, d1);
++    }
++    float l0[8], l1[8];
++    _mm256_storeu_ps(l0, _mm256_add_ps(c0, c1));
++    _mm256_storeu_ps(l1, _mm256_add_ps(d0, d1));
++    for (int k = 0; k < 8; k++) { s0 += l0[k]; s1 += l1[k]; }
++#endif
++    for (; i < n; i++) {
++        float w = (float)q[i];
++        s0 = MATMUL_F32_MADD(s0, x0[i], w);
++        s1 = MATMUL_F32_MADD(s1, x1[i], w);
++    }
++    out[0] = s0 * scale;
++    out[1] = s1 * scale;
++}
++
++static inline void kvq8_dot_lanes_x4(float out[4], const float *x0, const float *x1,
++                                     const float *x2, const float *x3, const uint8_t *row, int n) {
++    float scale = 0.f;
++    memcpy(&scale, row, sizeof(float));
++    if (scale == 0.f) {
++        out[0] = out[1] = out[2] = out[3] = 0.f;
++        return;
++    }
++    const int8_t *q = (const int8_t *)(row + sizeof(float));
++    int i = 0;
++    float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
++#ifdef KVQ8_AVX2
++    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
++    __m256 b0 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
++    __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps();
++    __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps();
++    for (; i + 16 <= n; i += 16) {
++        __m128i v16 = _mm_loadu_si128((const __m128i *)(q + i));
++        __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v16));
++        __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v16, 8)));
++        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(x0 + i), w0, a0); a1 = _mm256_fmadd_ps(_mm256_loadu_ps(x0 + i + 8), w1, a1);
++        b0 = _mm256_fmadd_ps(_mm256_loadu_ps(x1 + i), w0, b0); b1 = _mm256_fmadd_ps(_mm256_loadu_ps(x1 + i + 8), w1, b1);
++        c0 = _mm256_fmadd_ps(_mm256_loadu_ps(x2 + i), w0, c0); c1 = _mm256_fmadd_ps(_mm256_loadu_ps(x2 + i + 8), w1, c1);
++        d0 = _mm256_fmadd_ps(_mm256_loadu_ps(x3 + i), w0, d0); d1 = _mm256_fmadd_ps(_mm256_loadu_ps(x3 + i + 8), w1, d1);
++    }
++    float la[8], lb[8], lc[8], ld[8];
++    _mm256_storeu_ps(la, _mm256_add_ps(a0, a1));
++    _mm256_storeu_ps(lb, _mm256_add_ps(b0, b1));
++    _mm256_storeu_ps(lc, _mm256_add_ps(c0, c1));
++    _mm256_storeu_ps(ld, _mm256_add_ps(d0, d1));
++    for (int k = 0; k < 8; k++) { s0 += la[k]; s1 += lb[k]; s2 += lc[k]; s3 += ld[k]; }
++#endif
++    for (; i < n; i++) {
++        float w = (float)q[i];
++        s0 = MATMUL_F32_MADD(s0, x0[i], w);
++        s1 = MATMUL_F32_MADD(s1, x1[i], w);
++        s2 = MATMUL_F32_MADD(s2, x2[i], w);
++        s3 = MATMUL_F32_MADD(s3, x3[i], w);
++    }
++    out[0] = s0 * scale;
++    out[1] = s1 * scale;
++    out[2] = s2 * scale;
++    out[3] = s3 * scale;
++}
++
++static inline void kvq8_axpy(float *y, float a, const uint8_t *row, int n) {
++    float scale = 0.f;
++    memcpy(&scale, row, sizeof(float));
++    if (scale == 0.f) return;
++    float as = a * scale;
++    const int8_t *q = (const int8_t *)(row + sizeof(float));
++    int i = 0;
++#ifdef KVQ8_AVX2
++    const __m256 va = _mm256_set1_ps(as);
++    for (; i + 16 <= n; i += 16) {
++        __m128i v16 = _mm_loadu_si128((const __m128i *)(q + i));
++        __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v16));
++        __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v16, 8)));
++        _mm256_storeu_ps(y + i,     _mm256_fmadd_ps(va, w0, _mm256_loadu_ps(y + i)));
++        _mm256_storeu_ps(y + i + 8, _mm256_fmadd_ps(va, w1, _mm256_loadu_ps(y + i + 8)));
++    }
++#endif
++    for (; i < n; i++) y[i] = MATMUL_F32_MADD(y[i], as, (float)q[i]);
++}
++
++static inline void kvq8_axpy_x2(float *y0, float *y1, float a0, float a1, const uint8_t *row, int n) {
++    float scale = 0.f;
++    memcpy(&scale, row, sizeof(float));
++    if (scale == 0.f) return;
++    float s0 = a0 * scale, s1 = a1 * scale;
++    const int8_t *q = (const int8_t *)(row + sizeof(float));
++    int i = 0;
++#ifdef KVQ8_AVX2
++    const __m256 va0 = _mm256_set1_ps(s0), va1 = _mm256_set1_ps(s1);
++    for (; i + 16 <= n; i += 16) {
++        __m128i v16 = _mm_loadu_si128((const __m128i *)(q + i));
++        __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v16));
++        __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v16, 8)));
++        _mm256_storeu_ps(y0 + i,     _mm256_fmadd_ps(va0, w0, _mm256_loadu_ps(y0 + i)));
++        _mm256_storeu_ps(y0 + i + 8, _mm256_fmadd_ps(va0, w1, _mm256_loadu_ps(y0 + i + 8)));
++        _mm256_storeu_ps(y1 + i,     _mm256_fmadd_ps(va1, w0, _mm256_loadu_ps(y1 + i)));
++        _mm256_storeu_ps(y1 + i + 8, _mm256_fmadd_ps(va1, w1, _mm256_loadu_ps(y1 + i + 8)));
++    }
++#endif
++    for (; i < n; i++) {
++        float w = (float)q[i];
++        y0[i] = MATMUL_F32_MADD(y0[i], s0, w);
++        y1[i] = MATMUL_F32_MADD(y1[i], s1, w);
++    }
++}
++
++static inline void kvq8_axpy_x4(float *y0, float *y1, float *y2, float *y3,
++                                float a0, float a1, float a2, float a3, const uint8_t *row, int n) {
++    float scale = 0.f;
++    memcpy(&scale, row, sizeof(float));
++    if (scale == 0.f) return;
++    float s0 = a0 * scale, s1 = a1 * scale, s2 = a2 * scale, s3 = a3 * scale;
++    const int8_t *q = (const int8_t *)(row + sizeof(float));
++    int i = 0;
++#ifdef KVQ8_AVX2
++    const __m256 va0 = _mm256_set1_ps(s0), va1 = _mm256_set1_ps(s1), va2 = _mm256_set1_ps(s2), va3 = _mm256_set1_ps(s3);
++    for (; i + 16 <= n; i += 16) {
++        __m128i v16 = _mm_loadu_si128((const __m128i *)(q + i));
++        __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v16));
++        __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v16, 8)));
++        _mm256_storeu_ps(y0 + i,     _mm256_fmadd_ps(va0, w0, _mm256_loadu_ps(y0 + i)));
++        _mm256_storeu_ps(y0 + i + 8, _mm256_fmadd_ps(va0, w1, _mm256_loadu_ps(y0 + i + 8)));
++        _mm256_storeu_ps(y1 + i,     _mm256_fmadd_ps(va1, w0, _mm256_loadu_ps(y1 + i)));
++        _mm256_storeu_ps(y1 + i + 8, _mm256_fmadd_ps(va1, w1, _mm256_loadu_ps(y1 + i + 8)));
++        _mm256_storeu_ps(y2 + i,     _mm256_fmadd_ps(va2, w0, _mm256_loadu_ps(y2 + i)));
++        _mm256_storeu_ps(y2 + i + 8, _mm256_fmadd_ps(va2, w1, _mm256_loadu_ps(y2 + i + 8)));
++        _mm256_storeu_ps(y3 + i,     _mm256_fmadd_ps(va3, w0, _mm256_loadu_ps(y3 + i)));
++        _mm256_storeu_ps(y3 + i + 8, _mm256_fmadd_ps(va3, w1, _mm256_loadu_ps(y3 + i + 8)));
++    }
++#endif
++    for (; i < n; i++) {
++        float w = (float)q[i];
++        y0[i] = MATMUL_F32_MADD(y0[i], s0, w);
++        y1[i] = MATMUL_F32_MADD(y1[i], s1, w);
++        y2[i] = MATMUL_F32_MADD(y2[i], s2, w);
++        y3[i] = MATMUL_F32_MADD(y3[i], s3, w);
++    }
++}
++
++#endif
+diff --git a/c/openai_server.py b/c/openai_server.py
+index 9304d9a..aab2664 100644
+--- a/c/openai_server.py
++++ b/c/openai_server.py
+@@ -7898,6 +7898,7 @@ class Engine:
+         # (DECIDE) instead of scoring options through the logprob channel. chat=0
+         # means it has nothing else: the generating endpoints answer 400.
+         self.decides = self.caps.get("decide") == "1"
++        self.baymax_gate = self.caps.get("baymax_gate") == "1"
+         self.chats = self.caps.get("chat") != "0"
+         # decide_record=raw: the engine renders the request the way its own reference
+         # does (Clef), so the record carries the caller's values, not the gateway's
+@@ -8346,19 +8347,10 @@ class Engine:
+             return error
+         return RuntimeError(f"{error} ({engine_exit_status(status)})")
+ 
+-    def decide(self, record, cache_slot=0, cancelled=None):
+-        """One DECIDE round trip: the record out, the engine's DECISION back.
+-
+-        Returns (decision, stats): the parsed DECISION payload and the DONE line's
+-        statistics. A record the engine refuses raises the APIError its ERROR names
+-        (422 for DECIDE_INVALID); anything else the engine reports is a RuntimeError.
+-        No CANCEL is sent: a decision is one forward pass, and the admission is held
+-        until the engine's terminal frame either way."""
+-        if not self.decides:
+-            raise APIError(400, "This engine does not decide.", "model", "unsupported_endpoint")
++    def _send_decide_payload(self, payload, cache_slot=0):
++        """Send a raw DECIDE payload frame and wait for DECISION + DONE."""
+         if isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or not 0 <= cache_slot < self.kv_slots:
+             raise APIError(400, "Invalid cache slot.", "cache_slot")
+-        payload = decision_payload(record)
+         pending = _Pending(False)
+         with self.pending_lock:
+             if self.closed:
+@@ -8404,6 +8396,24 @@ class Engine:
+             else:
+                 raise value
+ 
++    def decide(self, record, cache_slot=0, cancelled=None):
++        """One DECIDE round trip: the record out, the engine's DECISION back."""
++        if not self.decides:
++            raise APIError(400, "This engine does not decide.", "model", "unsupported_endpoint")
++        payload = decision_payload(record)
++        return self._send_decide_payload(payload, cache_slot=cache_slot)
++
++    def decide_baymax_gate(self, prompt_text, *, dump_hidden=False, cache_slot=0):
++        """Run Option B hidden-state decision head on prefilled prompt prefix."""
++        if not self.baymax_gate:
++            raise APIError(400, "This engine does not expose baymax_gate.", "model", "unsupported_endpoint")
++        payload = json.dumps(
++            {"baymax_gate": 1, "prompt": prompt_text, "dump_hidden": bool(dump_hidden)},
++            ensure_ascii=False,
++            separators=(",", ":"),
++        ).encode("utf-8")
++        return self._send_decide_payload(payload, cache_slot=cache_slot)
++
+     def generate(self, prompt, max_tokens, temperature, top_p, on_text, cache_slot=0,
+                  cancelled=None, grammar=None, stopped=None, on_accept=None, audio=None,
+                  on_tool=None, image=None, logprobs=0, pin=False, on_echo=None,
+@@ -9587,7 +9597,7 @@ class APIHandler(BaseHTTPRequestHandler):
+             path = urlsplit(self.path).path
+             # A client written for Jev sends "jev-latest": on that route the
+             # served model answers whatever name was asked for.
+-            if path != "/v1/systemone":
++            if path not in ("/v1/systemone", "/v1/baymax/gate"):
+                 self.check_model(body)
+             if is_image_engine(self.server.engine) and path in TEXT_ENDPOINTS:
+                 raise APIError(400, f"`{self.server.model_id}` is an image generation model and "
+@@ -9608,6 +9618,8 @@ class APIHandler(BaseHTTPRequestHandler):
+                 self.completion(body, request_id)
+             elif path == "/v1/systemone":
+                 self.systemone(body, request_id)
++            elif path == "/v1/baymax/gate":
++                self.baymax_gate_route(body, request_id)
+             elif path == "/v1/messages":
+                 self.anthropic_messages(body, request_id)
+             elif path == "/v1/messages/count_tokens":
+@@ -9987,6 +9999,43 @@ class APIHandler(BaseHTTPRequestHandler):
+                                                   usage["read_tokens"]),
+                        request_id, headers)
+ 
++    def baymax_gate_route(self, body, request_id):
++        """Run Baymax Option B <0.1ms calibrated hidden-state head on current prompt."""
++        if not getattr(self.server.engine, "baymax_gate", False):
++            raise APIError(400, "Engine does not support baymax_gate.", "model", "unsupported_endpoint")
++        messages = body.get("messages")
++        if not isinstance(messages, list) or not messages:
++            raise APIError(422, "`messages` must be a non-empty array.", "messages")
++        validate_tools(body)
++        tools = body.get("tools") or body.get("functions") or None
++        tool_choice = body.get("tool_choice")
++        preserve_default = True if chat_flavor() == "qwen4" else preserve_thinking_default(messages, False)
++        preserve_thinking = body.get("preserve_thinking", preserve_default)
++        prompt = render_chat_for_arch(
++            messages,
++            True,
++            None,
++            tools,
++            tool_choice,
++            add_generation_prompt=True,
++            preserve_thinking=preserve_thinking,
++        )
++        marker = "<|im_start|>assistant\n"
++        pos = prompt.rfind(marker)
++        if pos != -1:
++            prompt = prompt[: pos + len(marker)]
++        cache_slot = body.get("cache_slot", 0)
++        if isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or not 0 <= cache_slot < self.server.kv_slots:
++            raise APIError(422, f"`cache_slot` must be an integer 0..{self.server.kv_slots - 1}.", "cache_slot")
++        result, _ = self.server.engine.decide_baymax_gate(
++            prompt,
++            dump_hidden=bool(body.get("dump_hidden", False)),
++            cache_slot=cache_slot,
++        )
++        result["id"] = request_id
++        result["model"] = self.server.model_id
++        self.send_json(200, result, request_id)
++
+     def _systemone_options(self, body):
+         """colibri's optional fields on /v1/systemone, none of which a Jev client
+         sends (docs/systemone.md lists them):
+diff --git a/c/qwen36.c b/c/qwen36.c
+index 9609af9..e8dcbf9 100644
+--- a/c/qwen36.c
++++ b/c/qwen36.c
+@@ -66,6 +66,8 @@ static int qwen36_max_ctx(void) {
+ #include <sys/resource.h>
+ #ifdef __linux__
+ #include <sched.h>
++#include <signal.h>
++#include <sys/prctl.h>
+ #include <sys/syscall.h>   /* the preload workers' own priority (q36_preload_worker) */
+ #endif
+ #include <unistd.h>
+@@ -103,6 +105,7 @@ static int qwen36_max_ctx(void) {
+ #endif
+ #include "qwen36_embedding.h"     /* the embedding rows read in place from the checkpoint */
+ #include "qwen36_dense_file.h"    /* canonical.qc: the INT8 dense matrices, converted once */
++#include "qwen36_cache_policy.h"  /* frequency-weighted aging expert eviction (Q36_EVICT=freq) */
+ /* The Metal graph (qwen36_graph.h) is the forward of the Metal engine build
+  * (`make qwen36 METAL=1` defines QWEN36_METAL). CUDA, the segment/edge adapters
+  * and the tests that include this file keep the CPU engine. */
+@@ -1266,6 +1269,71 @@ typedef struct {
+     int qth_scin, qth_scout;      /* LFM3's conv projections (with "dnout") */
+ } Layer;
+ 
++/* Baymax hybrid CPU/SSD/cache controls (Q36_DIRECT, Q36_EVICT, Q36_CPU_SEGMENT) */
++static int q36_direct_on(void) {
++    static int on = -1;
++    if (on < 0) { const char *e = getenv("Q36_DIRECT"); on = e && *e && atoi(e) != 0; }
++    return on;
++}
++static int q36_evict_freq_on(void) {
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("Q36_EVICT");
++        on = e && *e && (!strcmp(e, "freq") || !strcmp(e, "s3fifo") || atoi(e) != 0);
++    }
++    return on;
++}
++static int q36_cpu_segment_on(void) {
++    const char *e = getenv("Q36_CPU_SEGMENT");
++    return e && *e && atoi(e) != 0;
++}
++#if defined(__linux__) && defined(CPU_SETSIZE)
++static void q36_pin_cpuset_sysfs(const char *path, int tighten_only) {
++    if (!q36_cpu_segment_on()) return;
++    FILE *f = fopen(path, "r");
++    if (!f) return;
++    char buf[256];
++    if (!fgets(buf, sizeof buf, f)) { fclose(f); return; }
++    fclose(f);
++    cpu_set_t set; CPU_ZERO(&set);
++    int any = 0;
++    for (char *p = buf; *p;) {
++        while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\n' || *p == '\r') p++;
++        if (!*p) break;
++        char *end = NULL;
++        long a = strtol(p, &end, 10);
++        if (end == p) break;
++        long b = a;
++        if (*end == '-') {
++            p = end + 1;
++            b = strtol(p, &end, 10);
++            if (b < a) { long t = a; a = b; b = t; }
++        }
++        for (long c = a; c <= b; c++)
++            if (c >= 0 && c < CPU_SETSIZE) { CPU_SET((int)c, &set); any = 1; }
++        p = end;
++    }
++    if (!any) return;
++    if (tighten_only) {
++        cpu_set_t cur; CPU_ZERO(&cur);
++        if (sched_getaffinity(0, sizeof cur, &cur) == 0) {
++            int has_outside = 0;
++            for (int c = 0; c < CPU_SETSIZE; c++)
++                if (CPU_ISSET(c, &cur) && !CPU_ISSET(c, &set)) { has_outside = 1; break; }
++            if (!has_outside) return;
++        }
++    }
++    if (sched_setaffinity(0, sizeof set, &set) != 0) {
++        fprintf(stderr, "[cpu] q36_pin_cpuset_sysfs(%s) failed: %s\n", path, strerror(errno));
++    }
++}
++#else
++static void q36_pin_cpuset_sysfs(const char *path, int tighten_only) { (void)path; (void)tighten_only; }
++#endif
++static int q36_gguf_read_exp(const gguf_ctx *g, const gguf_tensor *t, void *dst, int64_t off, int64_t n) {
++    return (q36_direct_on() && n >= 65536) ? gguf_read_direct(g, t, dst, off, n) : gguf_read(g, t, dst, off, n);
++}
++
+ /* ---------- LRU expert cache (int8 weights + per-row float scales) ---------- */
+ /* pw: the expert as expert_ffn.h wants it (planar int4, gate|up|down), the
+  * only weight copy a slot holds when the shared kernel is active; g/u/d and
+@@ -1357,6 +1425,7 @@ typedef struct {
+      * a CPU step, a snapshot, a reset that must not be undone). */
+     uint8_t *dn_dev_fresh, *dn_host_stale; int dn_dev;
+     uint64_t clock, hits, miss;
++    uint64_t *layer_hits, *layer_miss;
+     RouteStats route;          /* CACHE_ROUTE / ROUTE_AGREE meters */
+     /* Telemetria per la dashboard (Brain/Profile): tempo di lettura esperti
+      * accumulato dall'avvio, e bitmap degli esperti toccati nel turno. */
+@@ -1381,6 +1450,8 @@ typedef struct {
+     uint8_t *is_pinned;
+     uint8_t *is_queued;
+     uint8_t *seen;             /* prefill-collected experts (COLIBRI_RESIDENT) */
++    QwenCachePolicy qcp;       /* aging-frequency eviction state when Q36_EVICT=freq */
++    int qcp_on;
+     int resident_mode;         /* 0 off; 1 pin this-prompt experts (CPU no-evict -> GPU resident) */
+     int resident_collecting;   /* prefill in progress, collecting routed experts */
+     int vk_hist;               /* the Vulkan tier is on: routes counted into route_trace.h's history */
+@@ -1595,16 +1666,30 @@ static int  slot_busy(const Slot *s) { return __atomic_load_n(&s->busy, __ATOMIC
+  * path and the PILOT worker both pick here, so neither can evict an expert a
+  * moe run is still reading. One whose expert the Vulkan tier holds goes first
+  * (vkt_ram_first: RAM and VRAM do not keep the same experts when RAM is short). */
+-static int slot_victim(const LCache *lc, int layer, int allow_pinned) {
++static int slot_victim_m(const Model *m, const LCache *lc, int layer, int allow_pinned) {
+     int lru = -1, dev = -1;
++    uint32_t best_score = UINT32_MAX;
++    const int use_freq = m && m->qcp_on && !allow_pinned;
++    const size_t base = use_freq ? (size_t)layer * (size_t)m->c.n_experts : 0;
+     for (int i = 0; i < lc->n; i++) {
+         const Slot *s = &lc->slots[i];
+         if (s->eid < 0 || slot_busy(s) || (s->pinned && !allow_pinned)) continue;
+         if (vkt_ram_first(layer, s->eid)) { if (dev < 0 || s->used < lc->slots[dev].used) dev = i; continue; }
+-        if (lru < 0 || s->used < lc->slots[lru].used) lru = i;
++        if (use_freq) {
++            uint32_t sc = qcp_score(&m->qcp, base + (size_t)s->eid);
++            if (lru < 0 || sc < best_score || (sc == best_score && s->used < lc->slots[lru].used)) {
++                best_score = sc;
++                lru = i;
++            }
++        } else {
++            if (lru < 0 || s->used < lc->slots[lru].used) lru = i;
++        }
+     }
+     return dev >= 0 ? dev : lru;
+ }
++static int slot_victim(const LCache *lc, int layer, int allow_pinned) {
++    return slot_victim_m(NULL, lc, layer, allow_pinned);
++}
+ 
+ static void ensure_pilot_worker_started(Model *m) {
+     if (!pilot_m) {
+@@ -1679,26 +1764,46 @@ static inline float *falloc(int64_t n) { return coli_falloc(n); }
+ 
+ #include "matmul_f32.h"   /* y[S,O] = x[S,I] @ W^T, W [O,I] f32 row-major */
+ #include "kv16.h"
+-
+-/* ---- the KV cache's numbers (kv16.h) ------------------------------------------------
+- * K and V are kept as float16: half the RAM of float32, each value clamped to +-65504 and
+- * rounded to the nearest float16 (kv16.h says why float16 and not bf16). A step's rows
+- * are rounded in its scratch before anything reads them (attention), so every read sees
+- * the same numbers: a key from the cache or from the scratch, the CPU's or a chain's,
+- * which rounds its rows alike before it writes them. Q36_KV=f32 keeps float32 (an A/B,
+- * the float32 references of the tiny oracles). The arrays are void *: their elements are
+- * q36_kv_es() bytes, and these helpers read and write them as floats. */
++#include "kv_q8.h"
++
++/* ---- the KV cache's numbers (kv16.h / kv_q8.h) -------------------------------------
++ * Q36_KV=f16 (default): float16, half the RAM of float32 (kv16.h).
++ * Q36_KV=q8: symmetric per-row int8 + float scale (kv_q8.h), ~half the RAM of float16
++ *   so 64K context fits comfortably under tight laptop budgets.
++ * Q36_KV=f32: float32 reference. */
++enum { Q36_KV_F32 = 0, Q36_KV_F16 = 1, Q36_KV_Q8 = 2 };
+ static int g_q36_kv16 = -1;
++static int g_q36_kv_q8 = -1;
++static inline int q36_kv_q8(void) {
++    if (g_q36_kv_q8 < 0) { const char *e = getenv("Q36_KV"); g_q36_kv_q8 = (e && !strcmp(e, "q8")) ? 1 : 0; }
++    return g_q36_kv_q8 && g_q36_kv16 != 0;
++}
+ static inline int q36_kv16(void) {
+     if (g_q36_kv16 < 0) { const char *e = getenv("Q36_KV"); g_q36_kv16 = !(e && !strcmp(e, "f32")); }
+-    return g_q36_kv16;
++    return q36_kv_q8() ? 0 : g_q36_kv16;
++}
++static inline int q36_kv_mode(void) {
++    if (q36_kv_q8()) return Q36_KV_Q8;
++    return q36_kv16() ? Q36_KV_F16 : Q36_KV_F32;
+ }
+ static inline size_t q36_kv_es(void) { return q36_kv16() ? sizeof(uint16_t) : sizeof(float); }
++static inline size_t q36_kv_row_bytes(const Cfg *c) {
++    return q36_kv_q8() ? kvq8_row_bytes(c->k_head_dim) : (size_t)c->k_head_dim * q36_kv_es();
++}
++static inline int64_t q36_kv_byte_at(const Model *m, int layer, int h, int t) {
++    int R = q36_kv_rows(m, layer);
++    return ((int64_t)h * R + t % R) * (int64_t)q36_kv_row_bytes(&m->c);
++}
+ static inline void *q36_kv_ptr(void *base, int64_t idx) { return (char *)base + idx * (int64_t)q36_kv_es(); }
+ static inline void q36_kv_put(void *base, int64_t idx, const float *src, int64_t n) {
+     if (q36_kv16()) kv16_pack((uint16_t *)base + idx, src, n);
+     else memcpy((float *)base + idx, src, (size_t)n * sizeof(float));
+ }
++static inline void q36_kv_put_row(void *base, int64_t byte_off, const float *src, int n) {
++    if (q36_kv_q8()) kvq8_pack((uint8_t *)base + byte_off, src, n);
++    else if (q36_kv16()) kv16_pack((uint16_t *)((uint8_t *)base + byte_off), src, n);
++    else memcpy((uint8_t *)base + byte_off, src, (size_t)n * sizeof(float));
++}
+ static inline float q36_kv_dot(const float *q, const void *base, int64_t idx, int n) {
+     return q36_kv16() ? kv16_dot_lanes(q, (const uint16_t *)base + idx, n) : dot_f32_lanes(q, (const float *)base + idx, n);
+ }
+@@ -1708,6 +1813,19 @@ static inline void q36_kv_axpy(float *y, float a, const void *base, int64_t idx,
+     for (int i = 0; i < n; i++) y[i] += a * v[i];
+ }
+ 
++/* KV cache + attention score bytes allocated after cache sizing (shared by CPU budget & VK tier). */
++static size_t q36_kv_later(Model *m) {
++    Cfg *c = &m->c; int ctx = qwen36_max_ctx(), R = q36_ring_for(c, ctx);
++    size_t row = (size_t)c->kv_heads * 2 * q36_kv_row_bytes(c), b = 0;
++    for (int i = 0; i < c->n_layers; i++)
++        if (c->is_attn[i]) b += row * (size_t)(R && c->win_layer && c->win_layer[i] ? R : ctx);
++    int thr = 1;
++#ifdef _OPENMP
++    thr = omp_get_max_threads();
++#endif
++    return b * (size_t)(g_q36_mux_slots > 1 ? g_q36_mux_slots : 1) + (size_t)thr * ctx * sizeof(float);
++}
++
+ /* y[1,O] = x[1,I] @ W^T with W quantized: q[O,I] int8 + scale per row.
+  * matmul_q lives in qgemv.h so tests/test_qgemv.c can link the exact kernel
+  * the engine runs (qwen36.c has a main() and cannot itself be linked into a
+@@ -3609,8 +3727,8 @@ static void load_tq(Model *m, const char *name, int I, int O, int quantize, cons
+         out->gq = malloc((size_t)t->nbytes); out->gq_type = t->type;
+         if (!out->gq || gguf_read(gg_ctx_of(t), t, out->gq, 0, t->nbytes)) { fprintf(stderr, "GGUF %s: read failed\n", t->name); exit(1); }
+         if (rheads) q36_rope_unpermute(out->gq, (size_t)gq_row_bytes(t->type, I), rheads, O / rheads);
+-        const int ht = q36_gq_held(t->type, O, I);   /* IQ1/IQ2/IQ3: their larger form at the first product on the CPU (q36_codes_now) */
+-        if (ht != t->type) {   /* interleaved by 16 for the CPU's kernels */
++        const int ht = q36_gq_held(t->type, O, I);
++        if (ht != t->type) {   /* interleaved by 16 for the CPU's kernels (including lm_head GQ_Q6_K_R16) */
+             const int64_t rb = gq_row_bytes(t->type, I), hb = gq_row_bytes(ht, I);
+             uint8_t *h = malloc((size_t)(hb * O));
+             if (!h) { fprintf(stderr, "OOM GGUF %s\n", t->name); exit(1); }
+@@ -5113,23 +5231,121 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
+         double ram_override = ram_env ? atof(ram_env) : 0.0;
+         int n_active = layer_end - layer_begin;
+         double slot_gb = 0.0, budget_gb = 0.0;
+-        cap = qwen36_cap_for_ram(resident, avail, ram_override,
+-                                  q36_eh(c), c->inter, c->n_experts, n_active,
+-                                  xf_mode(m), &slot_gb, &budget_gb);
+-        if (!QWEN_GRAPH(m))   /* the Metal graph has one cache of its own (QWEN_EXPERT_CACHE_BYTES) */
+-            fprintf(stderr, "[qwen36] cache auto-sized: %d slots/layer of %d experts "
+-                            "(%.1f GB budget via %s, %.1f GB dense resident, %.0f MB/slot)\n",
+-                    cap, c->n_experts, budget_gb,
+-                    ram_override > 0.0 ? "RAM_GB" : "88% of available RAM",
+-                    resident, slot_gb * 1000.0);
++        if (g_gguf && m->gqe_max > 0) {
++            budget_gb = ram_override > 0.0 ? ram_override : resident + avail * 0.88;
++            size_t dn_bytes = 0;
++            for (int li = layer_begin; allocate_state && li < layer_end; li++) {
++                if (!c->is_attn[li])
++                    dn_bytes += (q36_rec_cells(c) + (size_t)c->dn_conv_dim * (size_t)(c->dn_convk - 1)) * sizeof(float);
++            }
++            const char *mtp_env = getenv("Q36_MTP");
++            double mtp_res = (mtp_env && !strcmp(mtp_env, "1") && g_gg_mtp_layer >= 0) ? 0.50 : 0.0;
++            const char *ps_on = getenv("COLI_PREFIX_STORE");
++            const char *ps_mb_env = getenv("COLI_PREFIX_STORE_MB");
++            double prefix_res = (ps_on && strcmp(ps_on, "0") != 0)
++                ? ((ps_mb_env && atof(ps_mb_env) > 0.0) ? atof(ps_mb_env) / 1024.0 : 0.28)
++                : 0.0;
++            double later_gb = ram_override > 0.0
++                ? (((double)q36_kv_later(m) + (double)dn_bytes) / 1073741824.0 + 0.45 + prefix_res + mtp_res)
++                : 0.0;
++            double room = budget_gb - resident - later_gb;
++            slot_gb = (double)m->gqe_max / 1073741824.0;
++            int derived = (room > 0.0 && slot_gb > 0.0) ? (int)(room / slot_gb / (double)(n_active < 1 ? 1 : n_active)) : 1;
++            if (derived < 1) derived = 1;
++            if (c->n_experts > 0 && derived > c->n_experts) derived = c->n_experts;
++            cap = derived;
++            if (!QWEN_GRAPH(m))
++                fprintf(stderr, "[baymax_engine] cache auto-sized: %d slots/layer of %d experts "
++                                "(%.1f GiB budget via %s, %.1f GiB dense resident, %.2f MiB/slot, %.2f GiB state+mtp reserve)\n",
++                        cap, c->n_experts, budget_gb,
++                        ram_override > 0.0 ? "RAM_GB" : "88% of available RAM",
++                        resident, slot_gb * 1024.0, later_gb);
++        } else {
++            cap = qwen36_cap_for_ram(resident, avail, ram_override,
++                                      q36_eh(c), c->inter, c->n_experts, n_active,
++                                      xf_mode(m), &slot_gb, &budget_gb);
++            if (!QWEN_GRAPH(m))   /* the Metal graph has one cache of its own (QWEN_EXPERT_CACHE_BYTES) */
++                fprintf(stderr, "[baymax_engine] cache auto-sized: %d slots/layer of %d experts "
++                                "(%.1f GB budget via %s, %.1f GB dense resident, %.0f MB/slot)\n",
++                        cap, c->n_experts, budget_gb,
++                        ram_override > 0.0 ? "RAM_GB" : "88% of available RAM",
++                        resident, slot_gb * 1000.0);
++        }
+     }
+     m->cache = calloc((size_t)c->n_layers, sizeof(LCache));
+-    for (int i = layer_begin; i < layer_end; i++) {
+-        m->cache[i].cap = cap;
+-        m->cache[i].slots = calloc((size_t)cap, sizeof(Slot));
+-        m->cache[i].slot_by_expert = malloc((size_t)c->n_experts * sizeof(int));
+-        if (!m->cache[i].slot_by_expert) { fprintf(stderr,"OOM expert cache index\n"); exit(1); }
+-        for (int e = 0; e < c->n_experts; e++) m->cache[i].slot_by_expert[e] = -1;
++    m->layer_hits = calloc((size_t)c->n_layers, sizeof(uint64_t));
++    m->layer_miss = calloc((size_t)c->n_layers, sizeof(uint64_t));
++    {
++        int *lcaps = calloc((size_t)c->n_layers, sizeof(int));
++        for (int i = layer_begin; i < layer_end; i++) lcaps[i] = cap;
++        const char *lcf = getenv("Q36_LAYER_CAPS_FILE");
++        if (lcf && *lcf && c->n_experts > 0 && layer_end > layer_begin) {
++            FILE *cf = fopen(lcf, "r");
++            if (cf) {
++                double *wts = calloc((size_t)c->n_layers, sizeof(double));
++                int got = 0;
++                for (int i = 0; i < c->n_layers && fscanf(cf, "%lf", &wts[i]) == 1; i++) {
++                    if (wts[i] < 0.0) wts[i] = 0.0;
++                    got++;
++                }
++                fclose(cf);
++                if (got == c->n_layers) {
++                    int n_act = layer_end - layer_begin;
++                    int total_slots = n_act * cap;
++                    int hot_cfg = getenv("HOT") ? atoi(getenv("HOT")) : 0;
++                    int min_cap = hot_cfg + c->topk * 2;
++                    if (min_cap < 48) min_cap = 48;
++                    if (min_cap > cap) min_cap = cap;
++                    int max_cap = c->n_experts;
++                    double wsum = 0.0;
++                    for (int i = layer_begin; i < layer_end; i++) wsum += (wts[i] > 0.0 ? wts[i] : 1e-6);
++                    int sum = 0;
++                    int *locked = calloc((size_t)c->n_layers, sizeof(int));
++                    for (int i = layer_begin; i < layer_end; i++) {
++                        double wi = wts[i] > 0.0 ? wts[i] : 1e-6;
++                        int v = (int)((double)total_slots * wi / wsum + 0.5);
++                        if (v < min_cap) { v = min_cap; locked[i] = 1; }
++                        if (v > max_cap) { v = max_cap; locked[i] = 1; }
++                        lcaps[i] = v; sum += v;
++                    }
++                    /* Rebalance exact slot sum to total_slots (zero extra RAM). */
++                    int guard = 0;
++                    while (sum != total_slots && guard++ < total_slots * 2) {
++                        int delta = sum < total_slots ? 1 : -1;
++                        int best = -1; double best_err = -1e30;
++                        for (int i = layer_begin; i < layer_end; i++) {
++                            if (delta > 0 && lcaps[i] >= max_cap) continue;
++                            if (delta < 0 && lcaps[i] <= min_cap) continue;
++                            double wi = wts[i] > 0.0 ? wts[i] : 1e-6;
++                            double target = (double)total_slots * wi / wsum;
++                            double err = delta > 0 ? (target - lcaps[i]) : (lcaps[i] - target);
++                            if (err > best_err) { best_err = err; best = i; }
++                        }
++                        if (best < 0) break;
++                        lcaps[best] += delta; sum += delta;
++                    }
++                    free(locked);
++                    int cmin = lcaps[layer_begin], cmax = lcaps[layer_begin];
++                    for (int i = layer_begin; i < layer_end; i++) {
++                        if (lcaps[i] < cmin) cmin = lcaps[i];
++                        if (lcaps[i] > cmax) cmax = lcaps[i];
++                    }
++                    if (!QWEN_GRAPH(m))
++                        fprintf(stderr, "[baymax_engine] skew-weighted cache caps loaded from %s (min=%d max=%d sum=%d/%d)\n",
++                                lcf, cmin, cmax, sum, total_slots);
++                }
++                free(wts);
++            }
++        }
++        for (int i = layer_begin; i < layer_end; i++) {
++            int lcap = lcaps[i];
++            m->cache[i].cap = lcap;
++            m->cache[i].slots = calloc((size_t)lcap, sizeof(Slot));
++            m->cache[i].slot_by_expert = malloc((size_t)c->n_experts * sizeof(int));
++            if (!m->cache[i].slot_by_expert) { fprintf(stderr,"OOM expert cache index\n"); exit(1); }
++            for (int e = 0; e < c->n_experts; e++) m->cache[i].slot_by_expert[e] = -1;
++        }
++        free(lcaps);
+     }
+     /* per-layer DeltaNet recurrent + conv state (only for linear_attention layers) */
+     m->DN_rec = calloc((size_t)c->n_layers, sizeof(float*));
+@@ -5143,6 +5359,12 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
+         m->DN_conv[i] = calloc((size_t)c->dn_conv_dim * (c->dn_convk - 1), sizeof(float));
+     }
+     m->freq = calloc((size_t)c->n_layers * c->n_experts, sizeof(uint32_t));
++    if (q36_evict_freq_on() && c->n_experts > 0 && c->n_layers > 0) {
++        uint64_t age_step = (uint64_t)(layer_end - layer_begin) * (uint64_t)(c->topk > 0 ? c->topk : 1) * 128ull;
++        m->qcp_on = qcp_init(&m->qcp, (size_t)c->n_layers * (size_t)c->n_experts, age_step ? age_step : 4096ull);
++        if (m->qcp_on && !QWEN_GRAPH(m))
++            fprintf(stderr, "[qwen36] expert eviction: aging demand-frequency + LRU tiebreak (Q36_EVICT=freq)\n");
++    }
+     m->hot_pinned = 0; m->freq_token_count = 0;
+     m->hot_n         = getenv("HOT")    ? atoi(getenv("HOT"))    : 0;
+     m->warmup_tokens = getenv("WARMUP") ? atoi(getenv("WARMUP")) : 5;
+@@ -5152,6 +5374,27 @@ static void model_init_range(Model *m, const char *snap, int cap, int bits,
+     if (sv < 0.f) sv = 0.f; if (sv > 0.95f) sv = 0.95f;
+     m->pilot_smooth = sv;
+     m->is_pinned = calloc((size_t)c->n_layers * c->n_experts, sizeof(uint8_t));
++    {
++        const char *pinp = getenv("Q36_PIN_FILE");
++        if (pinp && *pinp && m->hot_n > 0 && c->n_layers > 0 && c->n_experts > 0) {
++            FILE *pf = fopen(pinp, "rb");
++            if (pf) {
++                size_t want = (size_t)c->n_layers * (size_t)c->n_experts;
++                size_t got = fread(m->is_pinned, 1, want, pf);
++                fclose(pf);
++                if (got == want) {
++                    int cnt = 0;
++                    for (size_t k = 0; k < want; k++) if (m->is_pinned[k]) cnt++;
++                    if (cnt > 0) {
++                        m->hot_pinned = 1;
++                        fprintf(stderr, "[HOT] Loaded %d pinned core experts from %s\n", cnt, pinp);
++                    }
++                } else {
++                    memset(m->is_pinned, 0, want);
++                }
++            }
++        }
++    }
+     m->seen = calloc((size_t)c->n_layers * c->n_experts, 1);
+     m->resident_mode = getenv("COLIBRI_RESIDENT") ? atoi(getenv("COLIBRI_RESIDENT")) : 0;
+     m->resident_collecting = 0;
+@@ -5497,6 +5740,16 @@ static int qwen_planar_record(Model *m, int layer, int eid, Slot *s, char *error
+ }
+ #endif
+ 
++static inline void q36_r16_pack_slice(
++    int j, const int ng[3], const int ft[3], const int ht[3], const int cols[3],
++    const int64_t fo[3], const int64_t ho[3], uint8_t *dst, const uint8_t *b
++) {
++    const int k = j < ng[0] ? 0 : j < ng[0] + ng[1] ? 1 : 2;
++    const int g = j - (k > 0 ? ng[0] : 0) - (k > 1 ? ng[1] : 0);
++    const int64_t fr = gq_row_bytes(ft[k], cols[k]), hr = gq_row_bytes(ht[k], cols[k]);
++    gq_r16_pack(ht[k], dst + ho[k] + (int64_t)g * 16 * hr, b + fo[k] + (int64_t)g * 16 * fr, 16, cols[k]);
++}
++
+ static void load_expert_merged(Model *m, int layer, int eid, Slot *s) {
+     /* new bytes in the slot: the copy derived from the last ones (gq_slot_i8's int8,
+      * gq_slot_file_rows' file rows, keyed by t8_eid) is stale. The CUDA tier's copy-mode
+@@ -5517,12 +5770,12 @@ static void load_expert_merged(Model *m, int layer, int eid, Slot *s) {
+             b = raw;
+         }
+         if (x->packed) {
+-            if (gguf_read(&g_gg, x->packed, b, (int64_t)eid * x->stride, x->eb_g + x->eb_u + x->eb_d)) {
++            if (q36_gguf_read_exp(&g_gg, x->packed, b, (int64_t)eid * x->stride, x->eb_g + x->eb_u + x->eb_d)) {
+                 fprintf(stderr, "GGUF: reading layer %d expert %d failed\n", layer, eid); exit(1);
+             }
+-        } else if (gguf_read(&g_gg, x->g, b, (int64_t)eid * x->eb_g, x->eb_g) ||
+-                   gguf_read(&g_gg, x->u, b + x->eb_g, (int64_t)eid * x->eb_u, x->eb_u) ||
+-                   gguf_read(&g_gg, x->d, b + x->eb_g + x->eb_u, (int64_t)eid * x->eb_d, x->eb_d)) {
++        } else if (q36_gguf_read_exp(&g_gg, x->g, b, (int64_t)eid * x->eb_g, x->eb_g) ||
++                   q36_gguf_read_exp(&g_gg, x->u, b + x->eb_g, (int64_t)eid * x->eb_u, x->eb_u) ||
++                   q36_gguf_read_exp(&g_gg, x->d, b + x->eb_g + x->eb_u, (int64_t)eid * x->eb_d, x->eb_d)) {
+             fprintf(stderr, "GGUF: reading layer %d expert %d failed\n", layer, eid); exit(1);
+         }
+         if (ilv) {   /* the three matrices' groups of 16 rows on the threads, unless the caller already runs on them */
+@@ -5535,11 +5788,13 @@ static void load_expert_merged(Model *m, int layer, int eid, Slot *s) {
+                 ng[k] = ht[k] != ft[k] ? rows[k] / 16 : 0;
+                 if (!ng[k]) memcpy(dst + ho[k], b + fo[k], (size_t)fb[k]);
+             }
+-            #pragma omp parallel for schedule(static) if (!omp_in_parallel() && !tl_loader_thread)
+-            for (int j = 0; j < ng[0] + ng[1] + ng[2]; j++) {
+-                const int k = j < ng[0] ? 0 : j < ng[0] + ng[1] ? 1 : 2, g = j - (k > 0 ? ng[0] : 0) - (k > 1 ? ng[1] : 0);
+-                const int64_t fr = gq_row_bytes(ft[k], cols[k]), hr = gq_row_bytes(ht[k], cols[k]);
+-                gq_r16_pack(ht[k], dst + ho[k] + (int64_t)g * 16 * hr, b + fo[k] + (int64_t)g * 16 * fr, 16, cols[k]);
++            if (!tl_loader_thread) {
++                #pragma omp parallel for schedule(static) if (!omp_in_parallel())
++                for (int j = 0; j < ng[0] + ng[1] + ng[2]; j++)
++                    q36_r16_pack_slice(j, ng, ft, ht, cols, fo, ho, dst, b);
++            } else {
++                for (int j = 0; j < ng[0] + ng[1] + ng[2]; j++)
++                    q36_r16_pack_slice(j, ng, ft, ht, cols, fo, ho, dst, b);
+             }
+         }
+         s->is_int4 = 0;
+@@ -5749,7 +6004,7 @@ static void qwen_expert_advise(Model *m, int layer, int eid) {
+         return;
+     }
+     if (g_gguf) {   /* the expert's rows in the layer's three tensors (load_expert_merged), or its packed slot */
+-        if (layer < 0 || layer >= m->c.n_layers || eid < 0 || eid >= m->c.n_experts) return;
++        if (q36_direct_on() || layer < 0 || layer >= m->c.n_layers || eid < 0 || eid >= m->c.n_experts) return;
+         const GqExp *x = &m->gqx[layer];
+         const gguf_tensor *t[3] = {x->packed ? x->packed : x->g, x->u, x->d};
+         int64_t bytes[3] = {x->packed ? x->eb_g + x->eb_u + x->eb_d : x->eb_g, x->eb_u, x->eb_d};
+@@ -6187,6 +6442,7 @@ static void expert_fetch(Model *m, int layer, int eid, Slot **out, int hold) {
+     ehit_mark(m, layer, eid);   /* tocca solo m->ehit[layer][eid] */
+     LCache *lc = &m->cache[layer];
+     pthread_mutex_lock(&g_pilot_mx);
++    if (m->qcp_on) qcp_touch(&m->qcp, (size_t)layer * (size_t)m->c.n_experts + (size_t)eid, 1);
+     while (g_pl_on && pl_busy_locked(layer, eid)) {   /* a loader is reading this very expert: take its copy */
+         pthread_mutex_unlock(&g_pilot_mx);
+         usleep(100);
+@@ -6194,18 +6450,21 @@ static void expert_fetch(Model *m, int layer, int eid, Slot **out, int hold) {
+     }
+     Slot *hit = slot_indexed(m, layer, eid);
+     if (hit) {
+-        m->hits++; hit->used = ++m->clock; *out = hit;
++        m->hits++;
++        if (m->layer_hits) m->layer_hits[layer]++;
++        hit->used = ++m->clock; *out = hit;
+         if (hold) slot_hold(hit);
+         pthread_mutex_unlock(&g_pilot_mx); return;
+     }
+     m->miss++;
++    if (m->layer_miss) m->layer_miss[layer]++;
+     Cfg *c = &m->c; Slot *s;
+     if (lc->n < lc->cap) { s = &lc->slots[lc->n++]; slot_ensure_allocated(m, s); }
+     else {
+-        /* LRU eviction: an unpinned slot first, else the oldest pinned one;
++        /* Eviction: unpinned lowest-score/LRU first, else oldest pinned;
+          * never one being loaded or computed from. */
+-        int lru = slot_victim(lc, layer, 0);
+-        if (lru < 0) lru = slot_victim(lc, layer, 1);
++        int lru = slot_victim_m(m, lc, layer, 0);
++        if (lru < 0) lru = slot_victim_m(m, lc, layer, 1);
+         while (lru < 0) {
+             /* Every slot is held or being loaded. Only this thread holds (the
+              * PILOT worker never does) and a moe run holds fewer slots than
+@@ -6229,7 +6488,7 @@ static void expert_fetch(Model *m, int layer, int eid, Slot **out, int hold) {
+             pthread_mutex_unlock(&g_pilot_mx);
+             sleep_ms(1);
+             pthread_mutex_lock(&g_pilot_mx);
+-            lru = slot_victim(lc, layer, 1);
++            lru = slot_victim_m(m, lc, layer, 1);
+         }
+         s = &lc->slots[lru]; s->pinned = 0;
+         if (vkt_ram_first(layer, s->eid)) vkt_ram_gave();
+@@ -6251,15 +6510,17 @@ static Model *g_pl_m; static int g_pl_next = 0, g_pl_done = 0, g_pl_loaded = 0;
+ static void *q36_preload_worker(void *arg) {
+     int me = (int)(intptr_t)arg; Model *m = g_pl_m; Cfg *c = &m->c;
+ #if defined(__linux__) && defined(CPU_SETSIZE)   /* as omp_tune.h: only where the including source asked for the GNU names */
+-    {   /* the engine's thread is bound to one core (OMP_PROC_BIND): do not inherit that, and stay out of its way */
++    if (q36_cpu_segment_on()) {
++        q36_pin_cpuset_sysfs("/sys/devices/cpu_atom/cpus", 0);
++    } else {   /* the engine's thread is bound to one core (OMP_PROC_BIND): do not inherit that, and stay out of its way */
+         cpu_set_t all; CPU_ZERO(&all);
+         long n = sysconf(_SC_NPROCESSORS_ONLN); if (n > CPU_SETSIZE) n = CPU_SETSIZE;
+         for (long i = 0; i < n; i++) CPU_SET((int)i, &all);
+         sched_setaffinity(0, sizeof all, &all);
++    }
+ #ifdef SYS_gettid
+-        setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 19);
++    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 19);
+ #endif
+-    }
+ #endif
+ #ifdef _OPENMP
+     omp_set_num_threads(1);   /* load_expert_merged's parallel loops: no second team beside the engine's */
+@@ -6423,6 +6684,16 @@ static void pin_hot_experts(Model *m) {
+         }
+     }
+     fprintf(stderr, "[HOT] Pinned %d experts (top-%d/layer) after %d warmup tokens\n", pinned_total, m->hot_n, m->freq_token_count);
++    {
++        const char *pinp = getenv("Q36_PIN_FILE");
++        if (pinp && *pinp && pinned_total > 0) {
++            FILE *pf = fopen(pinp, "wb");
++            if (pf) {
++                fwrite(m->is_pinned, 1, (size_t)c->n_layers * (size_t)c->n_experts, pf);
++                fclose(pf);
++            }
++        }
++    }
+ }
+ 
+ /* COLIBRI_RESIDENT: after prefill (mode 1) and continuously through decode (mode 2),
+@@ -6513,7 +6784,7 @@ static inline void mrope_at(const Model *m, int p, int pos3[3]) {
+ static inline void attention_task(const Model *m, const Layer *l, int layer,
+                                   const float *query, const float *k, const float *vv,
+                                   int S, int pos_base, int win, int ring,
+-                                  int gq, int nsub, int kv16, int sc_stride,
++                                  int gq, int nsub, int kv_mode, int sc_stride,
+                                   float *sc, float *ctx, int it) {
+     const Cfg *c = &m->c;
+     const int H = c->q_heads, KV = c->kv_heads, hd = c->head_dim, kvd = c->k_head_dim;
+@@ -6539,7 +6810,31 @@ static inline void attention_task(const Model *m, const Layer *l, int layer,
+     const int64_t ss = sc_stride;
+ 
+     /* 1. QK scores: cache rows [t0, tc) then scratch rows [tc, qpos] */
+-    if (kv16) {
++    if (kv_mode == Q36_KV_Q8) {
++        if (gq == 1) {
++            for (int t = t0; t < tc; t++)
++                sc[t - t0] = kvq8_dot_lanes(qbase, (const uint8_t *)Kl + q36_kv_byte_at(m, layer, kvh, t), kvd) * scale;
++        } else {
++            for (int t = t0; t < tc; t++) {
++                const int j = t - t0;
++                const uint8_t *krow8 = (const uint8_t *)Kl + q36_kv_byte_at(m, layer, kvh, t);
++                int g = 0;
++                for (; g + 3 < gq; g += 4) {
++                    float d4[4];
++                    kvq8_dot_lanes_x4(d4, qbase + (int64_t)g*hd, qbase + (int64_t)(g + 1)*hd, qbase + (int64_t)(g + 2)*hd,
++                                      qbase + (int64_t)(g + 3)*hd, krow8, kvd);
++                    for (int q = 0; q < 4; q++) sc[(int64_t)(g + q)*ss + j] = d4[q] * scale;
++                }
++                for (; g + 1 < gq; g += 2) {
++                    float d2[2];
++                    kvq8_dot_lanes_x2(d2, qbase + (int64_t)g*hd, qbase + (int64_t)(g + 1)*hd, krow8, kvd);
++                    sc[(int64_t)g*ss + j]       = d2[0] * scale;
++                    sc[(int64_t)(g + 1)*ss + j] = d2[1] * scale;
++                }
++                if (g < gq) sc[(int64_t)g*ss + j] = kvq8_dot_lanes(qbase + (int64_t)g*hd, krow8, kvd) * scale;
++            }
++        }
++    } else if (kv_mode == Q36_KV_F16) {
+         if (gq == 1) {
+             for (int t = t0; t < tc; t++)
+                 sc[t - t0] = kv16_dot_lanes(qbase, (const uint16_t *)Kl + q36_kv_at(m, layer, kvh, t), kvd) * scale;
+@@ -6606,7 +6901,27 @@ static inline void attention_task(const Model *m, const Layer *l, int layer,
+     }
+ 
+     /* 3. PV accumulation: cache rows [t0, tc) then scratch rows [tc, qpos] */
+-    if (kv16) {
++    if (kv_mode == Q36_KV_Q8) {
++        if (gq == 1) {
++            for (int t = t0; t < tc; t++)
++                kvq8_axpy(cbase, sc[t - t0], (const uint8_t *)Vl + q36_kv_byte_at(m, layer, kvh, t), kvd);
++        } else {
++            for (int t = t0; t < tc; t++) {
++                const int j = t - t0;
++                const uint8_t *vrow8 = (const uint8_t *)Vl + q36_kv_byte_at(m, layer, kvh, t);
++                int g = 0;
++                for (; g + 3 < gq; g += 4)
++                    kvq8_axpy_x4(cbase + (int64_t)g*hd, cbase + (int64_t)(g + 1)*hd,
++                                 cbase + (int64_t)(g + 2)*hd, cbase + (int64_t)(g + 3)*hd,
++                                 sc[(int64_t)g*ss + j], sc[(int64_t)(g + 1)*ss + j],
++                                 sc[(int64_t)(g + 2)*ss + j], sc[(int64_t)(g + 3)*ss + j], vrow8, kvd);
++                for (; g + 1 < gq; g += 2)
++                    kvq8_axpy_x2(cbase + (int64_t)g*hd, cbase + (int64_t)(g + 1)*hd,
++                                 sc[(int64_t)g*ss + j], sc[(int64_t)(g + 1)*ss + j], vrow8, kvd);
++                if (g < gq) kvq8_axpy(cbase + (int64_t)g*hd, sc[(int64_t)g*ss + j], vrow8, kvd);
++            }
++        }
++    } else if (kv_mode == Q36_KV_F16) {
+         if (gq == 1) {
+             for (int t = t0; t < tc; t++)
+                 kv16_axpy(cbase, sc[t - t0], (const uint16_t *)Vl + q36_kv_at(m, layer, kvh, t), kvd);
+@@ -6673,7 +6988,7 @@ static void attention_scores_ctx(Model *m, Layer *l, int layer,
+         if (S == 1 && gq < 4) gq = 1;
+     }
+     const int nsub = q_per_kv / gq;
+-    const int kv16 = q36_kv16();
++    const int kv_mode = q36_kv_mode();
+     int max_len = 0;
+     for (int s = 0; s < S; s++) {
+         int qpos = mr ? mr[s].pos : pos_base + s;
+@@ -6705,7 +7020,7 @@ static void attention_scores_ctx(Model *m, Layer *l, int layer,
+             float *sc = gq == 1 ? m->attn_sc + (int64_t)tid * m->kv_cap
+                                 : m->attn_sc_grp + (size_t)tid * per_thr;
+             attention_task(m, l, layer, query, k, vv, S, pos_base, win, ring,
+-                           gq, nsub, kv16, sc_stride, sc, ctx, it);
++                           gq, nsub, kv_mode, sc_stride, sc, ctx, it);
+         }
+     } else {
+         #pragma omp parallel for schedule(dynamic, 1)
+@@ -6717,7 +7032,7 @@ static void attention_scores_ctx(Model *m, Layer *l, int layer,
+             float *sc = gq == 1 ? m->attn_sc + (int64_t)tid * m->kv_cap
+                                 : m->attn_sc_grp + (size_t)tid * per_thr;
+             attention_task(m, l, layer, query, k, vv, S, pos_base, win, ring,
+-                           gq, nsub, kv16, sc_stride, sc, ctx, it);
++                           gq, nsub, kv_mode, sc_stride, sc, ctx, it);
+         }
+     }
+ }
+@@ -6788,20 +7103,20 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
+             else rope_head_partial(kh, pos, rotary, kvd, c->theta);
+         }
+     }
+-    /* the step's K and V as the cache keeps them (float16, q36_kv16), before anything reads them:
+-     * a row reads the same numbers from here as from the cache */
+-    if (q36_kv16()) { kv16_round(k, (int64_t)S*KV*kvd); kv16_round(vv, (int64_t)S*KV*kvd); }
++    /* the step's K and V as the cache keeps them (float16 / q8_0-like per-row int8), before anything reads them */
+     const int win = c->win_layer && c->win_layer[layer] ? c->window : 0;
++    const int ring = q36_kv_rows(m, layer) != m->max_t ? m->kv_ring : 0;
++    if (q36_kv16()) { kv16_round(k, (int64_t)S*KV*kvd); kv16_round(vv, (int64_t)S*KV*kvd); }
++    else if (q36_kv_q8() && ring) { kvq8_round_rows(k, S*KV, kvd); kvq8_round_rows(vv, S*KV, kvd); }
+     /* A sliding layer's ring (q36_kv_rows): the step's own rows are read from k/vv, where
+      * the cache would have them, and go into the ring after the scores; written first, the
+      * later rows of a long step would overwrite rows its earlier rows still see. */
+-    const int ring = q36_kv_rows(m, layer) != m->max_t ? m->kv_ring : 0;
+     if (!ring)
+         for (int s = 0; s < S; s++) for (int kvh = 0; kvh < KV; kvh++) {
+             int t = mr ? mr[s].pos : pos_base + s;
+             void *Kl = mr ? mr[s].seq->K[layer] : m->K[layer], *Vl = mr ? mr[s].seq->V[layer] : m->V[layer];
+-            q36_kv_put(Kl, q36_kv_at(m, layer, kvh, t), k + (int64_t)s*KV*kvd + kvh*kvd, kvd);
+-            q36_kv_put(Vl, q36_kv_at(m, layer, kvh, t), vv + (int64_t)s*KV*kvd + kvh*kvd, kvd);
++            q36_kv_put_row(Kl, q36_kv_byte_at(m, layer, kvh, t), k + (int64_t)s*KV*kvd + kvh*kvd, kvd);
++            q36_kv_put_row(Vl, q36_kv_byte_at(m, layer, kvh, t), vv + (int64_t)s*KV*kvd + kvh*kvd, kvd);
+         }
+     /* The rows before the step's: still in the ring. ring_pos is every sliding layer's, and the
+      * first one writes the step's rows into it after its scores: a step longer than the spare
+@@ -6824,8 +7139,8 @@ static void attention(Model *m, Layer *l, int layer, float *x, int S, int pos_ba
+             int t = mr ? mr[s].pos : pos_base + s;
+             void *Kl = mr ? mr[s].seq->K[layer] : m->K[layer], *Vl = mr ? mr[s].seq->V[layer] : m->V[layer];
+             for (int kvh = 0; kvh < KV; kvh++) {
+-                q36_kv_put(Kl, q36_kv_at(m, layer, kvh, t), k + (int64_t)s*KV*kvd + kvh*kvd, kvd);
+-                q36_kv_put(Vl, q36_kv_at(m, layer, kvh, t), vv + (int64_t)s*KV*kvd + kvh*kvd, kvd);
++                q36_kv_put_row(Kl, q36_kv_byte_at(m, layer, kvh, t), k + (int64_t)s*KV*kvd + kvh*kvd, kvd);
++                q36_kv_put_row(Vl, q36_kv_byte_at(m, layer, kvh, t), vv + (int64_t)s*KV*kvd + kvh*kvd, kvd);
+             }
+             int *rp = mr ? mr[s].seq->ring_pos : m->ring_pos;
+             if (rp) rp[t % ring] = t;
+@@ -7456,23 +7771,48 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
+     const GqExp *gx = &m->gqx[layer];
+     static int nodec = -1; if (nodec < 0) { const char *e = getenv("GQ_NODECODE"); nodec = e && *e == '1'; }
+     if (S == 1 && !nodec && !moe_gq_decode(m, layer, x, out, idx, val)) return;
+-    int *cnt = calloc((size_t)E + 1, sizeof(int)), *tok = malloc(sizeof(int) * (size_t)S * K);
+-    float *wt = falloc((int64_t)S * K);
++    static _Thread_local int *tl_cnt = NULL, *tl_fill = NULL, *tl_need = NULL, *tl_tok = NULL;
++    static _Thread_local float *tl_wt = NULL, *tl_X = NULL, *tl_G = NULL, *tl_U = NULL, *tl_Y = NULL;
++    static _Thread_local int tl_ecap = 0, tl_skcap = 0, tl_ncap = 0, tl_dcap = 0, tl_icap = 0;
++    if (E + 1 > tl_ecap) {
++        free(tl_cnt); free(tl_fill); free(tl_need);
++        tl_cnt = malloc((size_t)(E + 1) * sizeof(int));
++        tl_fill = malloc((size_t)(E + 1) * sizeof(int));
++        tl_need = malloc((size_t)(E + 1) * sizeof(int));
++        tl_ecap = E + 1;
++    }
++    if (S * K > tl_skcap) {
++        free(tl_tok); free(tl_wt);
++        tl_tok = malloc((size_t)S * K * sizeof(int));
++        tl_wt = falloc((int64_t)S * K);
++        tl_skcap = S * K;
++    }
++    int *cnt = tl_cnt, *fill = tl_fill, *need = tl_need, *tok = tl_tok;
++    float *wt = tl_wt;
++    memset(cnt, 0, (size_t)(E + 1) * sizeof(int));
+     for (int r = 0; r < S * K; r++) if (idx[r] >= 0) cnt[idx[r] + 1]++;
+     for (int e = 0; e < E; e++) cnt[e + 1] += cnt[e];            /* start offsets */
+-    int *fill = malloc(sizeof(int) * (size_t)E); memcpy(fill, cnt, sizeof(int) * (size_t)E);
++    memcpy(fill, cnt, sizeof(int) * (size_t)E);
+     for (int r = 0; r < S * K; r++) if (idx[r] >= 0) { int p = fill[idx[r]]++; tok[p] = r / K; wt[p] = val[r]; }
+     int nmax = 0; for (int e = 0; e < E; e++) { int n = cnt[e + 1] - cnt[e]; if (n > nmax) nmax = n; }
+-    float *X = falloc((int64_t)nmax * D), *G = falloc((int64_t)nmax * I), *U = falloc((int64_t)nmax * I), *Y = falloc((int64_t)nmax * D);
++    if (nmax > tl_ncap || D > tl_dcap || I > tl_icap) {
++        int nn_cap = nmax > tl_ncap ? nmax : tl_ncap;
++        int dd_cap = D > tl_dcap ? D : tl_dcap;
++        int ii_cap = I > tl_icap ? I : tl_icap;
++        free(tl_X); free(tl_G); free(tl_U); free(tl_Y);
++        tl_X = falloc((int64_t)nn_cap * dd_cap);
++        tl_G = falloc((int64_t)nn_cap * ii_cap);
++        tl_U = falloc((int64_t)nn_cap * ii_cap);
++        tl_Y = falloc((int64_t)nn_cap * dd_cap);
++        tl_ncap = nn_cap; tl_dcap = dd_cap; tl_icap = ii_cap;
++    }
++    float *X = tl_X, *G = tl_G, *U = tl_U, *Y = tl_Y;
+     gq_act act, ah; memset(&act, 0, sizeof act); memset(&ah, 0, sizeof ah);
+     /* a speculative verify's rows (S <= GQ_EXACT_ROWS) read the experts as a decode step does, the
+      * file's rows by eight where moe_gq_decode does: a row's bits are then a plain step's (#2874) */
+     const int f8 = S <= GQ_EXACT_ROWS && moe_gq_unit(gx, D, I) == 8;
+     ColiExpertStore store = q36_gq_expert_store(m);
+-    /* the experts this chunk needs, in order; misses of the next PF_CHUNK of them are read
+-     * concurrently before their compute (bounded well below cap so nothing prefetched is
+-     * evicted before it is used: prefetched slots carry the newest LRU clocks) */
+-    int *need = malloc(sizeof(int) * (size_t)E), nn = 0;
++    int nn = 0;
+     for (int e = 0; e < E; e++) if (cnt[e + 1] - cnt[e]) need[nn++] = e;
+     int pf = pf_chunk(); { int capl = m->cache[layer].cap; if (pf > capl / 2) pf = capl / 2 > 0 ? capl / 2 : 1; }
+     const int ahead = pf_ahead_on() && m->is_queued != NULL;
+@@ -7488,12 +7828,8 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
+         const int e = need[ii];
+         int n = cnt[e + 1] - cnt[e]; if (!n) continue;
+         const int *tl = tok + cnt[e]; const float *wl = wt + cnt[e];
+-        ColiExpertView ev; q36_gq_expert_acquire(&store, layer, e, &ev);   /* leased: the lookahead's PILOT loads may not evict it mid-matmul */
++        ColiExpertView ev; q36_gq_expert_acquire(&store, layer, e, &ev);
+         const uint8_t *wg = ev.gate.data, *wu = ev.up.data, *wd = ev.down.data;
+-        /* the expert's loops past its matmuls over the threads too (MOE_GQ_PAR, on): its rows' gather, the
+-         * activation and the sum. A prompt's team waited on them, an expert at a time: a quarter of a Coder
+-         * prompt's samples in libgomp. A row is a token of its own within one expert, so each output's sum
+-         * keeps its order (the experts one after the other), and every element's arithmetic is its own. */
+         const int par = moe_gq_par_on() && n > 1;
+         #pragma omp parallel for schedule(static) if (par)
+         for (int r = 0; r < n; r++) memcpy(X + (int64_t)r * D, x + (int64_t)tl[r] * D, sizeof(float) * (size_t)D);
+@@ -7505,13 +7841,6 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
+                 if (r < I / 8) gq_rows_f8(G + 8 * r, I, &act, wg + (int64_t)8 * r * rbg, rbg, gx->hg, D, 8);
+                 else gq_rows_f8(U + 8 * (r - I / 8), I, &act, wu + (int64_t)8 * (r - I / 8) * rbu, rbu, gx->hu, D, 8);
+             }
+-        } else if (gq_int_ok(gx->hg, D) && gq_int_ok(gx->hu, D) && !gq_act_set(&act, X, n, D))
+-            gq_matmul2_act(G, wg, gx->hg, U, wu, gx->hu, &act, I);   /* x quantized once */
+-        else {
+-            gq_matmul(G, X, wg, gx->hg, n, D, I);
+-            gq_matmul(U, X, wu, gx->hu, n, D, I);
+-        }
+-        {
+             const float sgv = gx->sg ? gx->sg[e] : 1.f, suv = gx->su ? gx->su[e] : 1.f;
+             const int64_t nq = (int64_t)n * I;
+             #pragma omp parallel for schedule(static) if (par)
+@@ -7520,28 +7849,43 @@ static void moe_gq_run(Model *m, int layer, const float *x, int S, float *out, c
+                 if (gx->su) U[q] *= suv;
+                 float gv = G[q]; G[q] = (gv / (1.f + expf(-gv))) * U[q];
+             }
++            if (!gq_act_set(&ah, G, n, I)) {
++                const int64_t rbd = gq_row_bytes(gx->hd, I);
++                #pragma omp parallel for schedule(static)
++                for (int r = 0; r < D / 8; r++) gq_rows_f8(Y + 8 * r, D, &ah, wd + (int64_t)8 * r * rbd, rbd, gx->hd, I, 8);
++            } else {
++                gq_matmul(Y, G, wd, gx->hd, n, I, D);
++            }
++        } else {
++            if (gq_int_ok(gx->hg, D) && gq_int_ok(gx->hu, D) && !gq_act_set(&act, X, n, D))
++                gq_matmul2_act(G, wg, gx->hg, U, wu, gx->hu, &act, I);
++            else {
++                gq_matmul(G, X, wg, gx->hg, n, D, I);
++                gq_matmul(U, X, wu, gx->hu, n, D, I);
++            }
++            const float sgv = gx->sg ? gx->sg[e] : 1.f, suv = gx->su ? gx->su[e] : 1.f;
++            const int64_t nq = (int64_t)n * I;
++            #pragma omp parallel for schedule(static) if (par)
++            for (int64_t q = 0; q < nq; q++) {
++                if (gx->sg) G[q] *= sgv;
++                if (gx->su) U[q] *= suv;
++                float gv = G[q]; G[q] = (gv / (1.f + expf(-gv))) * U[q];
++            }
++            gq_matmul(Y, G, wd, gx->hd, n, I, D);
+         }
+-        if (ex && !gq_act_set(&ah, G, n, I)) {
+-            const int64_t rbd = gq_row_bytes(gx->hd, I);
+-            #pragma omp parallel for schedule(static)
+-            for (int r = 0; r < D / 8; r++) gq_rows_f8(Y + 8 * r, D, &ah, wd + (int64_t)8 * r * rbd, rbd, gx->hd, I, 8);
+-        } else
+-        gq_matmul(Y, G, wd, gx->hd, n, I, D);
+         coli_expert_release(&store, &ev);
+         #pragma omp parallel for schedule(static) if (par)
+         for (int r = 0; r < n; r++) {
+             float *ys = Y + (int64_t)r * D;
+             if (gx->sd) for (int d = 0; d < D; d++) ys[d] *= gx->sd[e];
+-            if (m->L[layer].post_en)   /* Muse Spark: every expert's output scaled, then normalised */
++            if (m->L[layer].post_en)
+                 rmsnorm_scaled(ys, ys, m->L[layer].post_en, D, c->post_eps);
+             float *os = out + (int64_t)tl[r] * D; const float w = wl[r];
+             for (int d = 0; d < D; d++) os[d] += w * ys[d];
+         }
+     }
+     }
+-    free(need);
+     gq_act_free(&act); gq_act_free(&ah);
+-    free(cnt); free(tok); free(wt); free(fill); free(X); free(G); free(U); free(Y);
+ }
+ 
+ /* moe_ex: logits_in (the router's raw rows, S x E) when the caller already has them,
+@@ -7843,7 +8187,86 @@ static void moe_ex(Model *m, Layer *l, int layer, float *x, int S, float *out,
+     if (rp_cnt) { qt_replan(layer, rp_cnt, prefill_replan_cap()); free(rp_cnt); }   /* this layer's swaps upload while the next layers compute */
+     if (use_xf) { moe_xf_run(m, layer, x, S, out, xidx, xval); free(xidx); free(xval); }
+     if (use_vk) { moe_vk_run(m, l, layer, x, S, out, xidx, xval, routed_only); free(xidx); free(xval); }
+-    if (use_gq) { moe_gq_run(m, layer, x, S, out, xidx, xval); free(xidx); free(xval); }
++    if (use_gq) {
++        /* Opt-in miss-aware tail-expert skipping during decode/verify (default off = exact top-k). */
++        static float drop_w = -1.f;
++        static int min_keep = -1, max_miss = -1;
++        if (drop_w < 0.f) {
++            const char *dw = getenv("Q36_MISS_DROP_W");
++            const char *mk = getenv("Q36_MISS_MIN_KEEP");
++            const char *mm = getenv("Q36_MISS_MAX_PER_TOK");
++            drop_w = (dw && *dw) ? (float)atof(dw) : 0.f;
++            if (drop_w < 0.f) drop_w = 0.f;
++            if (drop_w > 0.9f) drop_w = 0.9f;
++            min_keep = (mk && *mk) ? atoi(mk) : 4;
++            if (min_keep < 1) min_keep = 1;
++            max_miss = (mm && *mm) ? atoi(mm) : 0;
++            if (max_miss < 0) max_miss = 0;
++        }
++        if ((drop_w > 0.f || max_miss > 0) && S <= GQ_EXACT_ROWS && K > 1 && E <= 512) {
++            uint8_t is_res[512];
++            uint8_t chosen[512];
++            memset(chosen, 0, (size_t)E);
++            pthread_mutex_lock(&g_pilot_mx);
++            for (int r = 0; r < S * K; r++) {
++                int e = xidx[r];
++                if (e >= 0 && e < E) is_res[e] = (slot_indexed(m, layer, e) != NULL) ? 1 : 0;
++            }
++            pthread_mutex_unlock(&g_pilot_mx);
++            /* Pass 1: select kept experts per token (always keep RAM-resident experts). */
++            for (int s = 0; s < S; s++) {
++                int *idx = xidx + (int64_t)s * K;
++                float *val = xval + (int64_t)s * K;
++                float orig_sum = 0.f;
++                int kept = 0, misses_kept = 0;
++                uint8_t keep[64] = {0};
++                int ord[64];
++                int nk = K < 64 ? K : 64;
++                for (int k = 0; k < nk; k++) {
++                    ord[k] = k;
++                    if (idx[k] >= 0) orig_sum += val[k];
++                    if (idx[k] >= 0 && idx[k] < E && is_res[idx[k]]) {
++                        keep[k] = 1; kept++; chosen[idx[k]] = 1;
++                    }
++                }
++                /* Sort candidate slots descending by routing weight. */
++                for (int a = 0; a < nk - 1; a++)
++                    for (int b = a + 1; b < nk; b++)
++                        if (val[ord[b]] > val[ord[a]]) { int t = ord[a]; ord[a] = ord[b]; ord[b] = t; }
++                for (int j = 0; j < nk; j++) {
++                    int k = ord[j];
++                    int e = idx[k];
++                    if (e < 0 || e >= E || keep[k]) continue;
++                    float share = orig_sum > 0.f ? (val[k] / orig_sum) : 0.f;
++                    int need_min = kept < min_keep;
++                    int ok_w = (drop_w <= 0.f) || (share >= drop_w);
++                    int ok_m = (max_miss <= 0) || (misses_kept < max_miss);
++                    if (need_min || (ok_w && ok_m)) {
++                        keep[k] = 1; kept++; misses_kept++; chosen[e] = 1;
++                    }
++                }
++                /* Pass 2 inside token: free ride on any miss already kept by another row in this verify batch. */
++                for (int k = 0; k < nk; k++) {
++                    int e = idx[k];
++                    if (!keep[k] && e >= 0 && e < E && chosen[e]) { keep[k] = 1; kept++; }
++                }
++                float kept_sum = 0.f;
++                for (int k = 0; k < nk; k++) {
++                    if (keep[k]) kept_sum += val[k];
++                    else { idx[k] = -1; val[k] = 0.f; }
++                }
++                if (kept_sum > 0.f && orig_sum > 0.f && kept_sum < orig_sum) {
++                    float scale = orig_sum / kept_sum;
++                    for (int k = 0; k < nk; k++) if (idx[k] >= 0) val[k] *= scale;
++                }
++            }
++            /* Note: also handle experts chosen by later rows in the same batch for earlier rows' zero-cost reuse?
++             * Already covered for rows > 0; keep pass-1/pass-2 O(S*K) and clean. */
++        }
++        moe_gq_run(m, layer, x, S, out, xidx, xval);
++        free(xidx);
++        free(xval);
++    }
+     /* The CUDA tier keeps its per-token shared block above because it overlaps
+      * resident GPU experts, and the Vulkan tier computes it inside moe_vk_run while
+      * its batch runs.  CPU prefill instead traverses each shared matrix once per
+@@ -8053,7 +8476,7 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
+          * on the updated row) and its gated norm, in one parallel region for the block. The
+          * per-row loop below forked a region per row for four passes. Every value is computed
+          * from the same values with the same operations in the same order: the same bits. */
+-        if (rows > 1 && !m->mux_rows && !dbg && m->snap_rows <= 0) {
++        if (rows > 1 && !m->mux_rows && !dbg) {
+             float *conv_all = falloc((int64_t)rows * conv_dim);
+             #pragma omp parallel for schedule(static)
+             for (int cc = 0; cc < conv_dim; cc++) {
+@@ -8067,6 +8490,10 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
+                     conv_all[(int64_t)r * conv_dim + cc] = acc / (1.f + expf(-acc));   /* silu */
+                     for (int kk = 0; kk < convk - 2; kk++) rg[kk] = rg[kk + 1];
+                     rg[convk - 2] = qkv[cc];
++                    if (base + r < m->snap_rows) {
++                        float *scv = m->snap_conv[base + r][layer] + (int64_t)cc * (convk - 1);
++                        for (int kk = 0; kk < convk - 1; kk++) scv[kk] = rg[kk];
++                    }
+                 }
+             }
+             #pragma omp parallel for schedule(static)
+@@ -8100,6 +8527,13 @@ static void deltanet(Model *m, Layer *l, int layer, float *x, int S, int pos_bas
+                         float kkd = kh[kk], qkd = qh[kk]; float *Sr = Sh + (int64_t)kk * vdim;
+                         for (int vv = 0; vv < vdim; vv++) { Sr[vv] += kkd * dl[vv]; ov[vv] += qkd * Sr[vv]; }
+                     }
++                    if (base + r < m->snap_rows) {
++                        memcpy(
++                            m->snap_rec[base + r][layer] + (int64_t)h * kdim * vdim,
++                            Sh,
++                            (size_t)kdim * vdim * sizeof(float)
++                        );
++                    }
+                     const float *zr = (gpu_block ? qkvz + (int64_t)r * proj_dim + conv_dim : zb + (int64_t)r * value_dim) + (int64_t)h * vdim;
+                     const float *w = l->dn_norm;
+                     double ms = 0; for (int d = 0; d < vdim; d++) ms += (double)ov[d] * ov[d];
+@@ -8533,6 +8967,8 @@ static void serve_echo(const char *id, int pos, int token, const float *lo, int
+  * the prompt (clef_head.h). When set, step() writes them here, [S, hidden]; the
+  * DECIDE path sets it around its one prefill and nothing else ever does. */
+ static float *g_hidden_sink = NULL;
++static int g_hidden_last_only = 0;
++static int g_skip_lm_head = 0;
+ 
+ static void q36_seq_swap(Model *m, Q36Seq *q);   /* below: a chain swaps a conversation in to rebuild it */
+ /* KV_SLOTS > 1 with COLI_KV_PLAN (coli_kv_plan.h): the conversations whose places on the device hold
+@@ -8596,6 +9032,59 @@ static void q36_mtp_lm_head(Model *m, const float *row, float *logits) {
+ }
+ /* The scores of the lm_head rows ids[0..n) on one normed row, on the host: the MTP head's draft
+  * list (Q36_MTP_VOCAB). Without host rows, the whole vocabulary and then the listed ids. */
++/* Build or refresh contiguous q8r16 cache for active draft vocab ids (~31 MiB). */
++static void q36_mtp_ensure_dvoc(Model *m, Q36Mtp *p) {
++    const QW *w = &m->lm_head;
++    if (!w->gq || !p->voc || p->voc->list_n <= 0) return;
++    if (p->voc_dvoc.q && p->voc_dgen == p->voc->list_gen) return;
++    int D = m->c.hidden;
++    int base_n = p->voc->list_n;
++    int padded = ((base_n + 15) / 16) * 16;
++    q36_wfree(p->voc_dvoc.q); free(p->voc_dvoc.sc);
++    memset(&p->voc_dvoc, 0, sizeof(p->voc_dvoc));
++    int8_t *q = q36_walloc((size_t)padded * D);
++    float *sc = malloc((size_t)padded * sizeof(float));
++    if (!q || !sc) { q36_wfree(q); free(sc); return; }
++    if (padded > base_n) {
++        memset(q + (size_t)base_n * D, 0, (size_t)(padded - base_n) * D);
++        for (int j = base_n; j < padded; j++) sc[j] = 1.f;
++    }
++    const float gs = w->gs != 0.f ? w->gs : 1.f;
++    const int r16 = gq_r16_base(w->gq_type) >= 0;
++    const int64_t rb = gq_row_bytes(w->gq_type, D);
++    const int *ids = p->voc->list;
++    #pragma omp parallel
++    {
++        float *tmp = falloc(D);
++        #pragma omp for schedule(static)
++        for (int j = 0; j < base_n; j++) {
++            if (r16) gq_r16_dequant_row(w->gq_type, w->gq, ids[j], tmp, D);
++            else gq_dequant_row(w->gq_type, w->gq + (int64_t)ids[j] * rb, tmp, D);
++            float am = 0.f;
++            for (int d = 0; d < D; d++) { float a = fabsf(tmp[d]); if (a > am) am = a; }
++            float s = am > 1e-12f ? am / 127.f : 1.f;
++            float inv = 1.f / s;
++            sc[j] = s * gs;
++            int8_t *dst_q = q + (int64_t)j * D;
++            for (int d = 0; d < D; d++) {
++                int v = (int)lrintf(tmp[d] * inv);
++                if (v > 127) v = 127;
++                if (v < -127) v = -127;
++                dst_q[d] = (int8_t)v;
++            }
++        }
++        free(tmp);
++    }
++    p->voc_dvoc.q = q;
++    p->voc_dvoc.sc = sc;
++    p->voc_dvoc.I = D;
++    p->voc_dvoc.O = padded;
++    p->voc_dvoc.gs = 1.f;
++    q36_q8_interleave_one(&p->voc_dvoc);
++    p->voc_dn = base_n;
++    p->voc_dgen = p->voc->list_gen;
++}
++
+ static void q36_mtp_lm_rows(Model *m, const float *row, const int *ids, int n, float *scores) {
+     Cfg *c = &m->c; const QW *w = &m->lm_head; int D = c->hidden;
+     if (w->q && w->sc && dense_idot_on()) {
+@@ -8614,6 +9103,62 @@ static void q36_mtp_lm_rows(Model *m, const float *row, const int *ids, int n, f
+     } else if (w->w) {
+         for (int j = 0; j < n; j++)
+             scores[j] = dot_f32_lanes(row, w->w + (int64_t)ids[j] * D, D);
++    } else if (w->gq) {
++        const float gs = w->gs != 0.f ? w->gs : 1.f;
++        const int r16 = gq_r16_base(w->gq_type) >= 0;
++        Q36Mtp *p = &g_q36_mtp;
++        if (p->voc && ids == p->voc->list && n > 0 && dense_idot_on()) {
++            q36_mtp_ensure_dvoc(m, p);
++            if (p->voc_dvoc.q && p->voc_dn <= n) {
++                static _Thread_local float *tl_ds = NULL;
++                static _Thread_local int tl_dscap = 0;
++                if (p->voc_dvoc.O > tl_dscap) {
++                    free(tl_ds);
++                    tl_ds = falloc(p->voc_dvoc.O);
++                    tl_dscap = p->voc_dvoc.O;
++                }
++                matmul_d(tl_ds, row, &p->voc_dvoc, 1, D, p->voc_dvoc.O);
++                memcpy(scores, tl_ds, (size_t)p->voc_dn * sizeof(float));
++                if (n > p->voc_dn) {
++                    float *tmp = falloc(D);
++                    const int64_t rb = gq_row_bytes(w->gq_type, D);
++                    for (int j = p->voc_dn; j < n; j++) {
++                        if (r16) gq_r16_dequant_row(w->gq_type, w->gq, ids[j], tmp, D);
++                        else gq_dequant_row(w->gq_type, w->gq + (int64_t)ids[j] * rb, tmp, D);
++                        scores[j] = dot_f32_lanes(row, tmp, D) * gs;
++                    }
++                    free(tmp);
++                }
++                return;
++            }
++        }
++        if (!r16 && gq_int_ok(w->gq_type, D)) {
++            gq_act a = {0};
++            if (!gq_act_set(&a, row, 1, D)) {
++                const int64_t rb = gq_row_bytes(w->gq_type, D);
++                #pragma omp parallel for schedule(static) if (n >= 256)
++                for (int j = 0; j < n; j++) {
++                    float val = 0.f;
++                    gq_row_all(&val, 1, &a, w->gq + (int64_t)ids[j] * rb, w->gq_type, D);
++                    scores[j] = val * gs;
++                }
++                gq_act_free(&a);
++                return;
++            }
++            gq_act_free(&a);
++        }
++        #pragma omp parallel if (n >= 256)
++        {
++            float *tmp = falloc(D);
++            const int64_t rb = gq_row_bytes(w->gq_type, D);
++            #pragma omp for schedule(static)
++            for (int j = 0; j < n; j++) {
++                if (r16) gq_r16_dequant_row(w->gq_type, w->gq, ids[j], tmp, D);
++                else gq_dequant_row(w->gq_type, w->gq + (int64_t)ids[j] * rb, tmp, D);
++                scores[j] = dot_f32_lanes(row, tmp, D) * gs;
++            }
++            free(tmp);
++        }
+     } else {
+         float *full = falloc(c->vocab);
+         q36_mtp_lm_head(m, row, full);
+@@ -8752,6 +9297,20 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
+         kv_prefix_record(&m->kvp, ids, pos_base, S);
+         m->token_count += S; m->freq_token_count += S;
+         m->kv_len = pos_base + S;
++    if (g_skip_lm_head) {
++        if (tm_on()) g_tm_pre_tokens += S;
++        free(x);
++        if (lf) fclose(lf);
++        if (m->resident_collecting) {
++            int prefill_end = m->first_step;
++            apply_resident(m, prefill_end ? 0 : 1);
++            if (prefill_end) {
++                m->first_step = 0;
++                if (m->resident_mode < 2) m->resident_collecting = 0;
++            }
++        }
++        return NULL;
++    }
+         return logit;
+     }
+ #endif
+@@ -8839,9 +9398,13 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
+     }
+     if (g_q36_mtp.on) q36_mtp_feed(m, ids, S, pos_base, x);   /* either chain brought every row back */
+     if (g_hidden_sink) {
+-        #pragma omp parallel for schedule(static)
+-        for (int s = 0; s < S; s++)
+-            rmsnorm_row(g_hidden_sink + (int64_t)s*D, x + (int64_t)s*D, m->final_norm, D, c->eps);
++        if (g_hidden_last_only) {
++            rmsnorm_row(g_hidden_sink, x + (int64_t)(S - 1) * D, m->final_norm, D, c->eps);
++        } else {
++            #pragma omp parallel for schedule(static)
++            for (int s = 0; s < S; s++)
++                rmsnorm_row(g_hidden_sink + (int64_t)s*D, x + (int64_t)s*D, m->final_norm, D, c->eps);
++        }
+     }
+ #ifdef COLI_CUDA
+     /* DFlash2's drafter: the chain put this forward's rows in its cache when it ran every layer */
+@@ -8856,6 +9419,20 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
+     m->token_count += S; m->freq_token_count += S;
+     if (!m->hot_pinned && m->hot_n > 0 && m->freq_token_count >= m->warmup_tokens) pin_hot_experts(m);
+     m->kv_len = pos_base + S;
++    if (g_skip_lm_head) {
++        if (tm_on()) g_tm_pre_tokens += S;
++        free(x);
++        if (lf) fclose(lf);
++        if (m->resident_collecting) {
++            int prefill_end = m->first_step;
++            apply_resident(m, prefill_end ? 0 : 1);
++            if (prefill_end) {
++                m->first_step = 0;
++                if (m->resident_mode < 2) m->resident_collecting = 0;
++            }
++        }
++        return NULL;
++    }
+     /* Lettura del prefill: una passata di lm_head per posizione, pagata SOLO
+      * dalle richieste che hanno chiesto il canale. La posizione p predice il
+      * token p+1, quindi si copre l'intero blocco fresco tranne il suo primo
+@@ -8889,18 +9466,30 @@ static float *step_ex_control(Model *m, const int *ids, int S, int pos_base, int
+         free(erow); free(elog);
+     }
+ #endif
+-    float *last = falloc(D);
++    float *last = falloc((int64_t)nlogits * D);
+     float *logit;
+     if (chain_logit) logit = chain_logit;   /* the chain ran the final norm and lm_head */
+     else
+     logit = falloc((int64_t)nlogits * c->vocab);
+     double _th = tm_now();
+-    if (!chain_logit)
+-    for (int r = 0; r < nlogits; r++) {
+-        float *lr = logit + (int64_t)r * c->vocab;
+-        rmsnorm_row(last, x + (int64_t)(S - nlogits + r)*D, m->final_norm, D, c->eps);
+-        if (!q36_qt_lmhead(m, lr, last, D, c->vocab))
+-            matmul_d(lr, last, &m->lm_head, 1, D, c->vocab);
++    if (!chain_logit) {
++        #pragma omp parallel for schedule(static) if (nlogits > 1)
++        for (int r = 0; r < nlogits; r++) {
++            rmsnorm_row(last + (int64_t)r * D, x + (int64_t)(S - nlogits + r)*D, m->final_norm, D, c->eps);
++        }
++        int used_qt = 0;
++        for (int r = 0; r < nlogits; r++) {
++            if (q36_qt_lmhead(m, logit + (int64_t)r * c->vocab, last + (int64_t)r * D, D, c->vocab)) {
++                used_qt = 1;
++            } else if (used_qt) {
++                matmul_d(logit + (int64_t)r * c->vocab, last + (int64_t)r * D, &m->lm_head, 1, D, c->vocab);
++            } else {
++                break;
++            }
++        }
++        if (!used_qt) {
++            matmul_d(logit, last, &m->lm_head, nlogits, D, c->vocab);
++        }
+     }
+     q36_logits_out(c, logit, (int64_t)nlogits * c->vocab);   /* the chain's too */
+     if (tm_on()) { tm_add(S, 5, tm_now()-_th); if (S==1) g_tm_dec_tokens++; else g_tm_pre_tokens += S; }
+@@ -8972,8 +9561,8 @@ static int q36_seq_alloc(Model *m, Q36Seq *q) {
+     }
+     for (int i = 0; ok && i < n; i++) {
+         if (c->is_attn[i]) {
+-            size_t kv = (size_t)c->kv_heads * q36_kv_rows(m, i) * c->k_head_dim;
+-            q->K[i] = malloc(kv * q36_kv_es()); q->V[i] = malloc(kv * q36_kv_es());
++            size_t kv = (size_t)c->kv_heads * q36_kv_rows(m, i) * q36_kv_row_bytes(c);
++            q->K[i] = malloc(kv); q->V[i] = malloc(kv);
+             ok = q->K[i] && q->V[i];
+         } else if (m->DN_rec[i]) {
+             q->DN_rec[i] = calloc(q36_rec_cells(c), sizeof(float));
+@@ -9094,7 +9683,7 @@ static void pilot_realload(Model *m, int layer, int eid) {
+     Slot *s;
+     if (lc->n < lc->cap) { s = &lc->slots[lc->n++]; slot_ensure_allocated(m, s); }
+     else {
+-        int lru = slot_victim(lc, layer, 0);
++        int lru = slot_victim_m(m, lc, layer, 0);
+         if (lru < 0) { m->is_queued[layer*c->n_experts+eid]=0; pthread_mutex_unlock(&g_pilot_mx); return; }
+         s = &lc->slots[lru]; s->pinned = 0;
+         if (vkt_ram_first(layer, s->eid)) vkt_ram_gave();
+@@ -9113,6 +9702,7 @@ static void pilot_realload(Model *m, int layer, int eid) {
+ static void *pilot_worker(void *arg) {
+     (void)arg;
+     tl_loader_thread = 1;
++    q36_pin_cpuset_sysfs("/sys/devices/cpu_atom/cpus", 0);
+     while (1) {
+         unsigned r = __atomic_load_n(&pilot_r, __ATOMIC_ACQUIRE);
+         unsigned w = __atomic_load_n(&pilot_w, __ATOMIC_ACQUIRE);
+@@ -9415,9 +10005,9 @@ static void q36_park_free(Model *m) {
+ }
+ /* rows [0, r) of a K or V cache of `rows` rows a head, head by head, between it and a copy */
+ static void q36_park_copy(const Cfg *c, void *kv, int rows, void *copy, int r, int out) {
+-    const size_t es = q36_kv_es(), D = (size_t)c->k_head_dim, b = (size_t)r * D * es;
++    const size_t rb = q36_kv_row_bytes(c), b = (size_t)r * rb;
+     for (int h = 0; h < c->kv_heads; h++) {
+-        char *a = (char *)kv + (size_t)h * rows * D * es, *p = (char *)copy + (size_t)h * b;
++        char *a = (char *)kv + (size_t)h * rows * rb, *p = (char *)copy + (size_t)h * b;
+         if (out) memcpy(p, a, b); else memcpy(a, p, b);
+     }
+ }
+@@ -9429,14 +10019,14 @@ static void q36_park(Model *m, int np, int max_tok) {
+               least = mn && atoi(mn) > 0 ? atoi(mn) : Q36_PARK_MIN, n = np + gen + Q36_PARK_SPEC;
+     if ((e && *e == '0') || g_q36_park.on || g_q36_mux_slots != 1 || !m->kvp.fed || m->kvp.tainted ||
+         H < least || m->kv_len != H || m->vis_rows || n >= H || !m->K || !m->V) return;
+-    const Cfg *c = &m->c; const size_t es = q36_kv_es(), D = (size_t)c->k_head_dim;
++    const Cfg *c = &m->c; const size_t rb = q36_kv_row_bytes(c);
+     int ok = (g_q36_park.K = calloc((size_t)c->n_layers, sizeof(void *))) != NULL &&
+              (g_q36_park.V = calloc((size_t)c->n_layers, sizeof(void *))) != NULL &&
+              (g_q36_park.fed = malloc((size_t)H * sizeof(int))) != NULL;
+     for (int i = 0; ok && i < c->n_layers; i++) {
+         if (!c->is_attn[i] || !m->K[i] || !m->V[i]) continue;
+         int r = q36_park_rows(m, i, n);
+-        size_t b = (size_t)c->kv_heads * r * D * es;
++        size_t b = (size_t)c->kv_heads * r * rb;
+         ok = (g_q36_park.K[i] = malloc(b)) != NULL && (g_q36_park.V[i] = malloc(b)) != NULL;
+         if (ok) {
+             q36_park_copy(c, m->K[i], q36_kv_rows(m, i), g_q36_park.K[i], r, 1);
+@@ -9450,7 +10040,7 @@ static void q36_park(Model *m, int np, int max_tok) {
+     const Q36Mtp *p = &g_q36_mtp;
+     if (ok && p->on && p->Kc && p->Vc) {   /* the CPU head's rows (with the device's head: rows it never wrote) */
+         int r = n < p->stride ? n : p->stride;
+-        size_t b = (size_t)c->kv_heads * r * D * es;
++        size_t b = (size_t)c->kv_heads * r * rb;
+         ok = (g_q36_park.mk = malloc(b)) != NULL && (g_q36_park.mv = malloc(b)) != NULL;
+         if (ok) {
+             q36_park_copy(c, p->Kc, p->stride, g_q36_park.mk, r, 1);
+@@ -9603,7 +10193,7 @@ static int q36_ps_ring(const Model *m, int i) { return m->kv_ring && m->c.win_la
+ /* the full layers' K and V rows, by position */
+ static int q36_ps_parts(const Model *m, ColiPsPart *parts) {
+     const Cfg *c = &m->c; int n = 0;
+-    const size_t row = (size_t)c->k_head_dim * q36_kv_es();
++    const size_t row = q36_kv_row_bytes(c);
+     for (int i = 0; i < c->n_layers; i++) {
+         if (!c->is_attn[i] || q36_ps_ring(m, i) || !m->K[i] || !m->V[i]) continue;
+         const int R = q36_kv_rows(m, i);
+@@ -9631,7 +10221,7 @@ static Q36PsState *q36_ps_state_save(Model *m, size_t *bytes) {
+     *bytes = 0;
+     for (int i = 0; i < c->n_layers; i++) if (!c->is_attn[i]) *bytes += (q36_rec_cells(c) + (size_t)c->dn_conv_dim * (c->dn_convk - 1)) * sizeof(float);
+     if (ok && m->kv_ring && m->ring_pos) {
+-        const size_t rb = (size_t)c->kv_heads * m->kv_ring * c->k_head_dim * q36_kv_es();
++        const size_t rb = (size_t)c->kv_heads * m->kv_ring * q36_kv_row_bytes(c);
+         ok = (x->rk = (void **)calloc((size_t)c->n_layers, sizeof(void *))) && (x->rv = (void **)calloc((size_t)c->n_layers, sizeof(void *))) &&
+              (x->ring_pos = (int *)malloc((size_t)m->kv_ring * sizeof(int)));
+         for (int i = 0; ok && i < c->n_layers; i++) {
+@@ -9684,7 +10274,7 @@ static int q36_ps_take(Model *m, const int *ids, int np, int held) {
+     if (x) {
+         q36_pin_state_put(m, x->st);
+         if (x->ring_pos) {
+-            const size_t rb = (size_t)c->kv_heads * m->kv_ring * c->k_head_dim * q36_kv_es();
++            const size_t rb = (size_t)c->kv_heads * m->kv_ring * q36_kv_row_bytes(c);
+             for (int i = 0; i < c->n_layers; i++)
+                 if (c->is_attn[i] && q36_ps_ring(m, i) && x->rk[i]) { memcpy(m->K[i], x->rk[i], rb); memcpy(m->V[i], x->rv[i], rb); }
+             memcpy(m->ring_pos, x->ring_pos, (size_t)m->kv_ring * sizeof(int));
+@@ -9885,7 +10475,7 @@ static void ensure_kv(Model *m){
+         const int top = qwen36_max_ctx(), R = q36_ring_for(c, top);
+         double b = 0;
+         for (int i = 0; i < c->n_layers; i++)
+-            if (c->is_attn[i]) b += 2.0 * c->kv_heads * c->k_head_dim * (double)q36_kv_es() * (R && c->win_layer && c->win_layer[i] ? R : top);
++            if (c->is_attn[i]) b += 2.0 * c->kv_heads * (double)q36_kv_row_bytes(c) * (R && c->win_layer && c->win_layer[i] ? R : top);
+         if (coli_kv_plan_host(b, compat_mem_available_gb() * 1e9)) m->max_t = top;
+     }
+ #ifdef COLI_CUDA
+@@ -9918,7 +10508,7 @@ static void ensure_kv(Model *m){
+     }
+     if (!ring) { free(m->ring_pos); m->ring_pos = NULL; }
+     m->K = calloc((size_t)c->n_layers, sizeof(void *)); m->V = calloc((size_t)c->n_layers, sizeof(void *));
+-    const size_t es = q36_kv_es();
++    const size_t rb = q36_kv_row_bytes(c);
+ #ifdef COLI_CUDA
+     const int parallel_copy = g_cuda_chain && q36cc_prompt_cache_enabled(ch);
+ #else
+@@ -9926,23 +10516,22 @@ static void ensure_kv(Model *m){
+ #endif
+     for (int i = 0; i < c->n_layers; i++){
+         if (c->is_attn[i]){
+-            int64_t kvd = c->k_head_dim;
+             int win = ring && c->win_layer && c->win_layer[i];
+             if (win && old_ring == ring && oldK && oldK[i]) {   /* the ring as it is */
+                 m->K[i] = oldK[i]; m->V[i] = oldV[i]; oldK[i] = oldV[i] = NULL;
+                 continue;
+             }
+             int rows = win ? ring : m->max_t;
+-            m->K[i] = malloc((size_t)c->kv_heads * rows * kvd * es);
+-            m->V[i] = malloc((size_t)c->kv_heads * rows * kvd * es);
++            m->K[i] = malloc((size_t)c->kv_heads * rows * rb);
++            m->V[i] = malloc((size_t)c->kv_heads * rows * rb);
+             if (!m->K[i] || !m->V[i]) { fprintf(stderr, "OOM KV cache, layer %d\n", i); exit(1); }
+             if (!parallel_copy && keep > 0 && oldK && oldK[i] && oldV[i]) {
+                 int ostride = old_ring && c->win_layer && c->win_layer[i] ? old_ring : old_stride;
+                 for (int h = 0; h < c->kv_heads; h++) {
+-                    memcpy(q36_kv_ptr(m->K[i], (int64_t)h*rows*kvd),
+-                           q36_kv_ptr(oldK[i], (int64_t)h*ostride*kvd), (size_t)keep*kvd*es);
+-                    memcpy(q36_kv_ptr(m->V[i], (int64_t)h*rows*kvd),
+-                           q36_kv_ptr(oldV[i], (int64_t)h*ostride*kvd), (size_t)keep*kvd*es);
++                    memcpy((uint8_t *)m->K[i] + (size_t)h*rows*rb,
++                           (uint8_t *)oldK[i] + (size_t)h*ostride*rb, (size_t)keep*rb);
++                    memcpy((uint8_t *)m->V[i] + (size_t)h*rows*rb,
++                           (uint8_t *)oldV[i] + (size_t)h*ostride*rb, (size_t)keep*rb);
+                 }
+             }
+         } else { m->K[i] = NULL; m->V[i] = NULL; }
+@@ -9952,21 +10541,20 @@ static void ensure_kv(Model *m){
+         for (int i = 0; i < c->n_layers; i++) {
+             for (int h = 0; h < c->kv_heads; h++) {
+                 if (!c->is_attn[i] || !oldK[i] || !oldV[i]) continue;
+-                int64_t kvd = c->k_head_dim;
+                 int win = ring && c->win_layer && c->win_layer[i];
+                 int rows = win ? ring : m->max_t;
+                 int ostride = old_ring && c->win_layer && c->win_layer[i] ? old_ring : old_stride;
+-                memcpy(q36_kv_ptr(m->K[i], (int64_t)h*rows*kvd),
+-                       q36_kv_ptr(oldK[i], (int64_t)h*ostride*kvd), (size_t)keep*kvd*es);
+-                memcpy(q36_kv_ptr(m->V[i], (int64_t)h*rows*kvd),
+-                       q36_kv_ptr(oldV[i], (int64_t)h*ostride*kvd), (size_t)keep*kvd*es);
++                memcpy((uint8_t *)m->K[i] + (size_t)h*rows*rb,
++                       (uint8_t *)oldK[i] + (size_t)h*ostride*rb, (size_t)keep*rb);
++                memcpy((uint8_t *)m->V[i] + (size_t)h*rows*rb,
++                       (uint8_t *)oldV[i] + (size_t)h*ostride*rb, (size_t)keep*rb);
+             }
+         }
+     }
+     if (ring && ring != old_ring) {
+         int nw = 0;
+         for (int i = 0; i < c->n_layers; i++) nw += c->is_attn[i] && c->win_layer[i];
+-        double row = 2.0 * c->kv_heads * c->k_head_dim * (double)es / 1073741824.0;
++        double row = 2.0 * c->kv_heads * (double)rb / 1073741824.0;
+         fprintf(stderr, "[qwen36] KV: %d sliding-window layers keep a ring of %d rows (window %d, %d spare), not %d: "
+                         "%.2f GiB of their cache instead of %.2f\n", nw, ring, c->window, ring - c->window, m->max_t,
+                 nw * row * ring, nw * row * m->max_t);
+@@ -9975,9 +10563,11 @@ static void ensure_kv(Model *m){
+     if (!oldK) {   /* the first cache: its numbers, said once */
+         double gib = 0;
+         for (int i = 0; i < c->n_layers; i++)
+-            if (c->is_attn[i]) gib += 2.0 * c->kv_heads * q36_kv_rows(m, i) * c->k_head_dim * (double)es / 1073741824.0;
+-        fprintf(stderr, "[qwen36] KV cache: %s, %.2f GiB at %d positions%s\n", q36_kv16() ? "float16" : "float32", gib, m->max_t,
+-                q36_kv16() ? " (half of float32; Q36_KV=f32 keeps float32)" : "");
++            if (c->is_attn[i]) gib += 2.0 * c->kv_heads * q36_kv_rows(m, i) * (double)rb / 1073741824.0;
++        fprintf(stderr, "[qwen36] KV cache: %s, %.2f GiB at %d positions%s\n",
++                q36_kv_q8() ? "int8_q8" : q36_kv16() ? "float16" : "float32", gib, m->max_t,
++                q36_kv_q8() ? " (per-row int8; ~half of float16)"
++                            : q36_kv16() ? " (half of float32; Q36_KV=f32 keeps float32)" : "");
+     }
+     if (oldK){
+         for (int i = 0; i < c->n_layers; i++){ if (oldK[i]) free(oldK[i]); if (oldV[i]) free(oldV[i]); }
+@@ -10466,7 +11056,7 @@ static void q36_spec_report(const Q36Spec *sp, const char *scope) {
+     if (sp->mtp_drafts) {
+         char g[384]; spec_gate_describe(&sp->gate, SPEC_SRC_MTP, g, sizeof g);
+         /* the graph's drafts skip the gate: what it measured follows "off:" */
+-        fprintf(stderr, "[qwen36 mtp] %s: %.2f tokens/forward (%llu forwards per %llu tokens) | acceptance %.1f%% (%llu/%llu drafts) | gate %s%s\n", scope,
++        fprintf(stderr, "[baymax_engine mtp] %s: %.2f tokens/forward (%llu forwards per %llu tokens) | acceptance %.1f%% (%llu/%llu drafts) | gate %s%s\n", scope,
+                 sp->forwards ? (double)sp->tokens / sp->forwards : 0.0,
+                 (unsigned long long)sp->forwards, (unsigned long long)sp->tokens,
+                 100.0 * sp->mtp_accepted / sp->mtp_drafts, (unsigned long long)sp->mtp_accepted,
+@@ -10477,7 +11067,7 @@ static void q36_spec_report(const Q36Spec *sp, const char *scope) {
+ #endif
+     }
+     if (sp->graph_mtp) {   /* every verify on the graph is its head's: no lookup line */
+-        fprintf(stderr, "[qwen36 mtp] %s: %llu drafts below the confidence %.2f left out, %llu steps without the "
++        fprintf(stderr, "[baymax_engine mtp] %s: %llu drafts below the confidence %.2f left out, %llu steps without the "
+                         "head%s\n", scope, (unsigned long long)sp->skipped, sp->min_p, (unsigned long long)sp->idle,
+                 sp->ended_ahead ? " | ended mid-verify" : "");
+         return;
+@@ -10486,9 +11076,9 @@ static void q36_spec_report(const Q36Spec *sp, const char *scope) {
+     if (!sp->gate.off) {
+         char g[384];
+         spec_gate_describe(&sp->gate, SPEC_SRC_LOOKUP, g, sizeof g);
+-        fprintf(stderr, "[qwen36 spec gate] %s: %s\n", scope, g);
++        fprintf(stderr, "[baymax_engine spec gate] %s: %s\n", scope, g);
+     }
+-    fprintf(stderr, "[qwen36 lookup] %s: %.2f tokens/forward (%llu forwards per %llu tokens) | "
++    fprintf(stderr, "[baymax_engine lookup] %s: %.2f tokens/forward (%llu forwards per %llu tokens) | "
+                     "acceptance %.1f%% (%llu/%llu drafts in %llu verifies) | gate %s, %llu declined, %llu probes%s\n",
+             scope, sp->forwards ? (double)sp->tokens / sp->forwards : 0.0,
+             (unsigned long long)sp->forwards, (unsigned long long)sp->tokens,
+@@ -10741,7 +11331,7 @@ static int serve_read_req(FILE *in, FILE *out, ServeReq *q){
+         if(kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(out, c.id, "bad submit header");
+         /* their payload's length is unknown: it cannot be skipped */
+         else if(kind == COLI_SERVE_COMMAND_IMAGE){ coli_serve_write_error(out, c.id, "bad image header"); rc = -1; }
+-        else if(kind == COLI_SERVE_COMMAND_DECIDE && g_clef){ coli_serve_write_error(out, c.id, "BAD_FRAME"); rc = -1; }
++        else if(kind == COLI_SERVE_COMMAND_DECIDE){ coli_serve_write_error(out, c.id, "BAD_FRAME"); rc = -1; }
+         coli_serve_command_dispose(&c);
+         return rc;
+     }
+@@ -10757,8 +11347,6 @@ static int serve_read_req(FILE *in, FILE *out, ServeReq *q){
+         g_pending_image.patches = coli_serve_command_take_payload(&c); g_pending_image.present = 1;
+         return 0;
+     case COLI_SERVE_COMMAND_DECIDE:
+-        /* an engine without a Clef head never announced decide=1: nothing to answer */
+-        if(!g_clef){ coli_serve_command_dispose(&c); return 0; }
+         if(c.payload_bytes > Q36_MAX_DECIDE_BYTES){ coli_serve_command_dispose(&c); coli_serve_write_error(out, q->id, "BAD_FRAME"); return 0; }
+         q->slot = c.slot; q->plen = (int)c.payload_bytes;
+         q->payload = (char *)coli_serve_command_take_payload(&c);
+@@ -11457,6 +12045,23 @@ static void serve_one_turn(Model *m, ServeReq *q){
+         if (m->kv_len >= least && m->kvp.len == m->kv_len) q36_ps_save(m, m->kvp.fed, m->kv_len, 1);
+     }
+     {char scope[96]; snprintf(scope, sizeof scope, "turn %s", q->id); q36_spec_report(&spec, scope);}
++    if (g_q36_mtp.on && g_q36_mtp.voc && (g_q36_mtp.voc->found == DRAFT_VOCAB_NO_FILE || g_q36_mtp.voc->run.rebuilds > 0)) {
++        q36_mtp_vocab_save();
++    }
++    {
++        const char *lsf = getenv("Q36_LAYER_STATS_FILE");
++        if (lsf && *lsf && m->layer_hits && m->layer_miss) {
++            FILE *sf = fopen(lsf, "w");
++            if (sf) {
++                for (int li = 0; li < m->c.n_layers; li++)
++                    fprintf(sf, "%d %llu %llu %d\n", li,
++                            (unsigned long long)m->layer_hits[li],
++                            (unsigned long long)m->layer_miss[li],
++                            m->cache[li].cap);
++                fclose(sf);
++            }
++        }
++    }
+     q36_spec_free(&spec);
+ #ifdef COLI_CUDA
+     q36cc_report(m);
+@@ -11695,6 +12300,156 @@ static void clef_serve_one(Model *m, ServeReq *q){
+     decide_record_free(&rec);
+ }
+ 
++#include "baymax_head.h"
++
++static BaymaxDecisionHead g_baymax_head;
++static struct {
++    int *ids;
++    int len, cap;
++    float *hidden;
++    int hidden_dim;
++} g_baymax_gate_cache;
++
++static void q36_baymax_head_load(Model *m, const char *snap) {
++    char buf[2048] = "";
++    const char *env = getenv("Q36_BAYMAX_HEAD");
++    if (env && *env) {
++        snprintf(buf, sizeof(buf), "%s", env);
++    } else if (snap && *snap) {
++        size_t slen = strlen(snap);
++        if (slen > 5 && !strcmp(snap + slen - 5, ".gguf")) {
++            const char *slash = strrchr(snap, '/');
++            if (slash && (size_t)(slash - snap) + 20 < sizeof(buf)) {
++                size_t dlen = (size_t)(slash - snap);
++                memcpy(buf, snap, dlen);
++                snprintf(buf + dlen, sizeof(buf) - dlen, "/baymax_gate.bin");
++            } else {
++                snprintf(buf, sizeof(buf), "baymax_gate.bin");
++            }
++        } else {
++            snprintf(buf, sizeof(buf), "%s/baymax_gate.bin", snap);
++        }
++    }
++    if (buf[0] && baymax_head_load(&g_baymax_head, buf, m->c.hidden)) {
++        fprintf(stderr, "[baymax-head] loaded %s (%d heads, dim=%d)\n",
++                buf, g_baymax_head.n_heads, g_baymax_head.hidden_dim);
++    }
++}
++
++static void baymax_gate_serve_one(Model *m, ServeReq *q) {
++    char reason[256] = "";
++    jval *root = json_parse_checked(q->payload);
++    if (!root || root->t != J_OBJ) {
++        json_free(root);
++        coli_serve_write_error(stdout, q->id, "DECIDE_INVALID gate payload must be a JSON object");
++        return;
++    }
++    jval *pv = json_get(root, "prompt");
++    jval *dv = json_get(root, "dump_hidden");
++    int dump_hidden = dv && ((dv->t == J_BOOL && dv->boolean) || (dv->t == J_NUM && dv->num != 0.0));
++    if (!pv || pv->t != J_STR || !pv->str[0]) {
++        json_free(root);
++        coli_serve_write_error(stdout, q->id, "DECIDE_INVALID prompt must be a non-empty string");
++        return;
++    }
++    int *ids = NULL, np = 0;
++    encode_text(pv->str, &ids, &np);
++    json_free(root);
++    int max_ctx = qwen36_max_ctx();
++    if (np < 1 || np > max_ctx) {
++        snprintf(reason, sizeof(reason), "DECIDE_INVALID gate prompt tokens %d out of range 1..%d", np, max_ctx);
++        free(ids);
++        coli_serve_write_error(stdout, q->id, reason);
++        return;
++    }
++    printf("ACCEPT %s %d\n", q->id, np); fflush(stdout);
++
++    int D = m->c.hidden;
++    float *hidden_last = (float *)malloc((size_t)D * sizeof(float));
++    if (!hidden_last) {
++        free(ids);
++        coli_serve_write_error(stdout, q->id, "DECIDE_FAILED out of memory");
++        return;
++    }
++
++    int reuse = 0;
++    double backbone_ms = 0.0;
++    double t_start = decide_now_ms();
++    if (g_baymax_gate_cache.len == np && g_baymax_gate_cache.hidden_dim == D &&
++        g_baymax_gate_cache.ids && g_baymax_gate_cache.hidden &&
++        memcmp(g_baymax_gate_cache.ids, ids, (size_t)np * sizeof(int)) == 0 &&
++        kv_prefix_reuse(&m->kvp, ids, np) == np) {
++        memcpy(hidden_last, g_baymax_gate_cache.hidden, (size_t)D * sizeof(float));
++        reuse = np;
++    } else {
++        double tb = decide_now_ms();
++        q36_vision_detach(m);
++        int want_max = np + 4096;
++        m->max_t = want_max < max_ctx ? want_max : max_ctx;
++        ensure_kv(m);
++        reuse = kv_prefix_off() ? 0 : kv_prefix_reuse(&m->kvp, ids, np);
++        if (reuse && !q36_ring_holds(m->ring_pos, m->kv_ring, reuse - m->c.window + 1, reuse)) reuse = 0;
++        if (!reuse || reuse < np) {
++            int got = q36_ps_take(m, ids, np, reuse);
++            if (got > reuse) reuse = got;
++        }
++        if (reuse >= np) reuse = 0;
++        if (!reuse) {
++            reset_recurrent(m);
++            m->kv_len = 0;
++        }
++        m->first_step = 1;
++        if (m->seen) memset(m->seen, 0, (size_t)m->c.n_layers * m->c.n_experts);
++        if (m->momentum_logits) memset(m->momentum_logits, 0, (size_t)m->c.n_layers * m->c.n_experts * sizeof(float));
++        g_skip_lm_head = 1;
++        int marks[2], nm = q36_ps_marks(m, ids, np, reuse, marks), at = reuse;
++        for (int k = 0; k < nm; k++) {
++            float *d0 = step_ex_control(m, ids + at, marks[k] - at, at, 1, NULL);
++            free(d0);
++            q36_ps_save(m, ids, marks[k], 1);
++            at = marks[k];
++        }
++        g_hidden_sink = hidden_last;
++        g_hidden_last_only = 1;
++        float *dummy = step_ex_control(m, ids + at, np - at, at, 1, NULL);
++        g_hidden_sink = NULL;
++        g_hidden_last_only = 0;
++        g_skip_lm_head = 0;
++        free(dummy);
++        backbone_ms = decide_now_ms() - tb;
++
++        if (g_baymax_gate_cache.cap < np) {
++            int *grown = (int *)realloc(g_baymax_gate_cache.ids, (size_t)np * sizeof(int));
++            if (grown) { g_baymax_gate_cache.ids = grown; g_baymax_gate_cache.cap = np; }
++        }
++        if (!g_baymax_gate_cache.hidden || g_baymax_gate_cache.hidden_dim != D) {
++            free(g_baymax_gate_cache.hidden);
++            g_baymax_gate_cache.hidden = (float *)malloc((size_t)D * sizeof(float));
++            g_baymax_gate_cache.hidden_dim = D;
++        }
++        if (g_baymax_gate_cache.ids && g_baymax_gate_cache.cap >= np && g_baymax_gate_cache.hidden) {
++            memcpy(g_baymax_gate_cache.ids, ids, (size_t)np * sizeof(int));
++            g_baymax_gate_cache.len = np;
++            memcpy(g_baymax_gate_cache.hidden, hidden_last, (size_t)D * sizeof(float));
++        }
++    }
++
++    size_t jlen = 0;
++    char *json = baymax_head_eval_json(&g_baymax_head, hidden_last, D, backbone_ms, np, reuse, dump_hidden, &jlen);
++    double elapsed = decide_now_ms() - t_start;
++    if (!json) {
++        coli_serve_write_error(stdout, q->id, "DECIDE_FAILED out of memory");
++    } else {
++        ColiServeDone done = {0, elapsed > 0 ? np / (elapsed / 1e3) : 0.0,
++                              np > 0 ? (100.0 * reuse / (double)np) : 0.0, rss_gb(), np, 0};
++        coli_serve_write_decision(stdout, q->id, json, jlen);
++        coli_serve_write_done(stdout, q->id, &done);
++        free(json);
++    }
++    free(hidden_last);
++    free(ids);
++}
++
+ static char *q36_read_file(const char *path){
+     FILE *f = fopen(path, "rb");
+     if (!f) return NULL;
+@@ -12068,7 +12823,9 @@ static void serve_mux(Model *m){
+                 if (bad || rq[q.slot].active || rq[q.slot].waiting) {
+                     printf("ERROR %s %s\n", q.id, bad ? "invalid cache slot" : "SLOT_BUSY"); fflush(stdout);
+                 } else if (r == 3) {
+-                    q36_mux_bind(m, q.slot); clef_serve_one(m, &q);
++                    q36_mux_bind(m, q.slot);
++                    if (g_clef) clef_serve_one(m, &q);
++                    else baymax_gate_serve_one(m, &q);
+                 } else {
+                     Q36MuxReq *t = &rq[q.slot];
+                     memset(t, 0, sizeof *t); t->q = q; q.payload = NULL;
+@@ -12199,7 +12956,7 @@ static void serve_loop(Model *m){
+      * modalita' serve prima della prima richiesta (docs/serve_protocol.md) */
+     /* Clef answers DECIDE too, and still chats: decide=1 without chat=0. Its
+      * records come in the raw form (decide_record=raw, decide_serve.h). */
+-    printf("CAPS vision=%d%s\n",m->vis_ready?1:0,g_clef?" decide=1 decide_record=raw":"");
++    printf("CAPS vision=%d%s baymax_gate=1\n",m->vis_ready?1:0,g_clef?" decide=1 decide_record=raw":"");
+     printf("STAT 0 0.00 0.0 %.2f\n",rss_gb());
+     fflush(stdout);
+     emap_emit(m);          /* dopo READY e STAT: il boot reader legge STAT dopo il sentinel */
+@@ -12220,7 +12977,7 @@ vkc_restart_if_lost("qwen36");   /* a device lost for real: a fresh engine (the
+          * inkling.c, kimi_k3.c, qwen38.c, deepseek_v41.c and colibri.c
+          * already do this. */
+         if(r==2){ serve_one(m,&q); q36_vision_detach(m); free(q.payload); emap_emit(m); }
+-        if(r==3){ clef_serve_one(m,&q); free(q.payload); }
++        if(r==3){ if(g_clef) clef_serve_one(m,&q); else baymax_gate_serve_one(m,&q); free(q.payload); emap_emit(m); }
+     }
+ }
+ 
+@@ -12470,21 +13227,6 @@ static int vk_load(void *ctx, int layer, int e, VktExpertSrc *src, void **h) {
+     return 1;
+ }
+ static void vk_release(void *ctx, void *h) { (void)ctx; slot_release((Slot *)h); }
+-/* What the serve allocates once the tier is up (VktConfig.ram_later): the KV cache at the
+- * served context, a sliding layer's ring (q36_ring_for), for each conversation (KV_SLOTS),
+- * and the attention's score rows, one per thread (#2314: a pool sized from the RAM free
+- * before them took their room and the KV cache's allocation failed). */
+-static size_t q36_kv_later(Model *m) {
+-    Cfg *c = &m->c; int ctx = qwen36_max_ctx(), R = q36_ring_for(c, ctx);
+-    size_t row = (size_t)c->kv_heads * c->k_head_dim * 2 * q36_kv_es(), b = 0;
+-    for (int i = 0; i < c->n_layers; i++)
+-        if (c->is_attn[i]) b += row * (size_t)(R && c->win_layer && c->win_layer[i] ? R : ctx);
+-    int thr = 1;
+-#ifdef _OPENMP
+-    thr = omp_get_max_threads();
+-#endif
+-    return b * (size_t)(g_q36_mux_slots > 1 ? g_q36_mux_slots : 1) + (size_t)thr * ctx * sizeof(float);
+-}
+ static void vk_tier_start(Model *m, const char *snap, int cap, int expert_is_int4, int expert_mixed) {
+     Cfg *c = &m->c;
+     if (!g_vk_ready || c->n_experts == 0 || qq_active()) return;
+@@ -12601,7 +13343,18 @@ int main(int argc, char **argv) {
+      * 16C/32T part). OMP_NUM_THREADS wins, COLI_NO_OMP_TUNE=1 disables. Before it,
+      * the hot team (omp_tune.h), which re-runs the engine once with libgomp's settings. */
+     coli_omp_hot_team(argv, "qwen36", coli_omp_env_on("COLI_CUDA") || coli_omp_env_on("COLI_METAL"));
++#if defined(__linux__) && defined(PR_SET_PDEATHSIG)
++    {
++        const char *pdeath = getenv("Q36_PARENT_DEATH_SIG");
++        if (pdeath && *pdeath && atoi(pdeath) != 0) {
++            prctl(PR_SET_PDEATHSIG, SIGKILL);
++            pid_t watch = (pid_t)atoi(pdeath);
++            if (watch > 1 && kill(watch, 0) != 0) _exit(0);
++        }
++    }
++#endif
+     coli_omp_tune_threads("qwen36");
++    q36_pin_cpuset_sysfs("/sys/devices/cpu_core/cpus", 1);
+     /* The sampler (qwen36_sample.h) draws from libc's rand(), which glibc seeds with 1: every
+      * run drew the same sequence, and nothing could repeat a run on purpose or vary it. SEED
+      * seeds it as the other engines do (mimo, inkling, deepseek_v41; coli_env.h): set, a run
+@@ -12759,7 +13512,7 @@ int main(int argc, char **argv) {
+     char cap_disp[16];
+     if (cap > 0) snprintf(cap_disp, sizeof cap_disp, "%d", cap);
+     else snprintf(cap_disp, sizeof cap_disp, "auto");
+-    fprintf(stderr, "== qwen36 Phase-2 engine | cache=%s/layer bits=%d ctx=%d pilot=%d wide=%d hot=%d smooth=%.2f conf=%.2f ==\n",
++    fprintf(stderr, "== baymax_engine | cache=%s/layer bits=%d ctx=%d pilot=%d wide=%d hot=%d smooth=%.2f conf=%.2f ==\n",
+            cap_disp, bits, qwen36_max_ctx(), g_pilot, g_wide, hot_n, smooth, conf);
+ 
+ 
+@@ -12848,6 +13601,7 @@ int main(int argc, char **argv) {
+ #endif
+     model_init(&m, snap, cap, bits);
+     if (g_tok_exact) q36_clef_load(&m, snap);
++    q36_baymax_head_load(&m, snap);
+     g_expert_gs = m.c.expert_gs;
+     if (g_expert_gs) fprintf(stderr, "[qwen36] group-scaled experts: gs=%d\n", g_expert_gs);
+     fprintf(stderr, "resident weights loaded in %.1fs | RSS after load: %.2f GB\n", m.dense_load_s, rss_gb());
+@@ -13263,6 +14017,19 @@ int main(int argc, char **argv) {
+     if (getenv("SERVE") && getenv("SERVE")[0] == '1') {
+         if (!g_tok) { fprintf(stderr, "[serve] tokenizer.json required (put in SNAP or set TOK)\n"); return 1; }
+         q36_preload_start(&m);
++        if (m.hot_pinned && g_pilot >= 1 && m.is_pinned) {
++            ensure_pilot_worker_started(&m);
++            int enq = 0;
++            for (int l = 0; l < m.c.n_layers; l++) {
++                if (m.c.dense_layer && m.c.dense_layer[l]) continue;
++                for (int e = 0; e < m.c.n_experts; e++) {
++                    if (m.is_pinned[(size_t)l * (size_t)m.c.n_experts + (size_t)e])
++                        enq += pilot_enqueue(&m, l, e);
++                }
++            }
++            if (enq > 0)
++                fprintf(stderr, "[baymax_engine] background pre-warm queued %d pinned core experts (%d workers)\n", enq, pilot_threads());
++        }
+         serve_loop(&m);
+         return 0;
+     }
+@@ -13453,6 +14220,7 @@ static void qwen36_segment_model_destroy(Qwen36SegmentEngine *engine) {
+     free(model->attn_sc);
+     free(model->attn_sc_grp); model->attn_sc_grp = NULL; model->attn_sc_grp_cap = 0;
+     free(model->seen); free(model->is_queued); free(model->is_pinned);
++    if (model->qcp_on) { qcp_free(&model->qcp); model->qcp_on = 0; }
+     free(model->momentum_logits); free(model->freq);
+     free(model->DN_conv); free(model->DN_rec); free(model->dn_dev_fresh); free(model->dn_host_stale);
+     free(model->cache); free(model->active_of); free(model->L);
+@@ -13603,12 +14371,12 @@ static int qwen36_segment_session_create(
+          layer++) {
+         size_t cells;
+         if (config->is_attn[layer]) {
++            size_t rb = q36_kv_row_bytes(config);
+             if (coli_segment_size_mul((size_t)config->kv_heads,
+                                       options->context_tokens, &cells) ||
+-                coli_segment_size_mul(cells, (size_t)config->k_head_dim,
+-                                      &cells)) goto oom;
+-            session->K[layer] = calloc(cells, q36_kv_es());
+-            session->V[layer] = calloc(cells, q36_kv_es());
++                coli_segment_size_mul(cells, rb, &cells)) goto oom;
++            session->K[layer] = calloc(cells, 1);
++            session->V[layer] = calloc(cells, 1);
+             if (!session->K[layer] || !session->V[layer]) goto oom;
+         } else {
+             if (coli_segment_size_mul((size_t)config->dn_vheads,
+@@ -13700,15 +14468,14 @@ static int qwen36_segment_spans(
+     for (uint32_t layer = session->engine->layer_begin;
+          layer < session->engine->layer_end; layer++) {
+         if (config->is_attn[layer]) {
+-            size_t row_bytes = (size_t)position * config->k_head_dim *
+-                               q36_kv_es();
+-            size_t stride = (size_t)session->context_tokens *
+-                            config->k_head_dim;
++            size_t rb = q36_kv_row_bytes(config);
++            size_t row_bytes = (size_t)position * rb;
++            size_t stride_bytes = (size_t)session->context_tokens * rb;
+             for (int kv = 0; kv < 2; kv++) {
+                 void *state = kv ? session->V[layer] : session->K[layer];
+                 for (int head = 0; head < config->kv_heads; head++)
+                     spans[count++] = (ColiSegmentStateSpan){
+-                        q36_kv_ptr(state, (int64_t)(head * stride)), row_bytes};
++                        (uint8_t *)state + (size_t)head * stride_bytes, row_bytes};
+             }
+         } else {
+             size_t rec_cells, conv_cells;
+diff --git a/c/qwen36_mtp.h b/c/qwen36_mtp.h
+index 7f62fc4..986e7c2 100644
+--- a/c/qwen36_mtp.h
++++ b/c/qwen36_mtp.h
+@@ -16,6 +16,7 @@ typedef struct {
+     QW sh_g, sh_u, sh_d;
+     QW *eg, *eu, *ed;                /* [E] */
+     QW dvoc; int nvoc;               /* the shared lm_head rows selected by vid */
++    QW voc_dvoc; int voc_dn; uint64_t voc_dgen;   /* cached contiguous q8r16 slice for active draft vocab */
+     DraftVocab *voc;                 /* Q36_MTP_VOCAB: adaptive draft vocabulary (draft_vocab.h); NULL = full or vid */
+     uint64_t voc_gen; int voc_reuse; /* one more at every rebuild of voc's list; the prompt tokens serve kept */
+     float last_p;                    /* the newest draft's probability under the head */
+@@ -61,6 +62,50 @@ static void q36_mtp_expert_qw(QW *w, const int8_t *q, const float *sc,
+     }
+ }
+ /* A MoE head's router, its shared expert's gate and its routed experts, as the container keeps them */
++static void q36_mtp_load_gguf_exp(const char *nm, int e, int in_d, int out_d, QW *out) {
++    const gguf_tensor *t = (g_gg_mtp_open ? gguf_mark(&g_gg_mtp, nm) : NULL);
++    if (!t) t = gguf_mark(&g_gg, nm);
++    if (!t || t->n_dims != 3 || t->ne[0] != in_d || t->ne[1] != out_d || t->ne[2] <= e) {
++        fprintf(stderr, "GGUF %s: missing or invalid MTP expert tensor shape\n", nm);
++        exit(1);
++    }
++    if (!gq_blk_decoder(t->type) && t->type != GQ_F32 && t->type != GQ_F16 && t->type != GQ_BF16) {
++        fprintf(stderr, "GGUF %s: unsupported MTP expert type %s\n", nm, gq_type_name(t->type));
++        exit(1);
++    }
++    memset(out, 0, sizeof *out);
++    out->I = in_d; out->O = out_d; out->gs = 1.f;
++    if (!gg_scale(t, 1, &out->gs)) out->gs = 1.f;
++    const int64_t eb = t->nbytes / t->ne[2];
++    uint8_t *raw = (uint8_t *)malloc((size_t)eb);
++    if (!raw || gguf_read(gg_ctx_of(t), t, raw, (int64_t)e * eb, eb)) {
++        fprintf(stderr, "GGUF %s: reading MTP expert %d failed\n", nm, e);
++        exit(1);
++    }
++    if (t->type == GQ_F32 || t->type == GQ_F16 || t->type == GQ_BF16) {
++        float *w = falloc((int64_t)in_d * out_d);
++        if (t->type == GQ_F32) memcpy(w, raw, (size_t)eb);
++        else {
++            const int64_t rb = gq_row_bytes(t->type, in_d);
++            for (int r = 0; r < out_d; r++)
++                gq_dequant_row(t->type, raw + (int64_t)r * rb, w + (int64_t)r * in_d, in_d);
++        }
++        free(raw); out->w = w; return;
++    }
++    const int ht = q36_gq_held(t->type, out_d, in_d);
++    if (ht != t->type) {
++        const int64_t rb = gq_row_bytes(t->type, in_d), hb = gq_row_bytes(ht, in_d);
++        uint8_t *h = (uint8_t *)malloc((size_t)(hb * out_d));
++        if (!h) { fprintf(stderr, "OOM MTP GGUF expert %s\n", nm); exit(1); }
++        #pragma omp parallel for schedule(static)
++        for (int g = 0; g < out_d / 16; g++)
++            gq_r16_pack(ht, h + (int64_t)g * 16 * hb, raw + (int64_t)g * 16 * rb, 16, in_d);
++        free(raw); out->gq = h; out->gq_type = ht;
++    } else {
++        out->gq = raw; out->gq_type = t->type;
++    }
++}
++
+ static void q36_mtp_load_experts(Model *m) {
+     Cfg *c = &m->c; Q36Mtp *p = &g_q36_mtp;
+     int D = c->hidden, E = p->E, I = p->I;
+@@ -68,6 +113,18 @@ static void q36_mtp_load_experts(Model *m) {
+     p->sh_gate = load_t_n(m, "mtp.layers.0.mlp.shared_expert_gate.weight", D);
+     p->eg = calloc(E, sizeof(QW)); p->eu = calloc(E, sizeof(QW)); p->ed = calloc(E, sizeof(QW));
+     if (!p->eg || !p->eu || !p->ed) { fprintf(stderr, "OOM MTP experts\n"); exit(1); }
++    if (g_gguf) {
++        char ng[128], nu[128], nd[128];
++        snprintf(ng, sizeof ng, "blk.%d.ffn_gate_exps.weight", g_gg_mtp_layer);
++        snprintf(nu, sizeof nu, "blk.%d.ffn_up_exps.weight", g_gg_mtp_layer);
++        snprintf(nd, sizeof nd, "blk.%d.ffn_down_exps.weight", g_gg_mtp_layer);
++        for (int e = 0; e < E; e++) {
++            q36_mtp_load_gguf_exp(ng, e, D, I, &p->eg[e]);
++            q36_mtp_load_gguf_exp(nu, e, D, I, &p->eu[e]);
++            q36_mtp_load_gguf_exp(nd, e, I, D, &p->ed[e]);
++        }
++        return;
++    }
+     for (int e = 0; e < E; e++) {
+         char name[128], sn[128];
+         snprintf(name, sizeof name, "mtp.layers.0.mlp.experts.%d.merged_weight", e);
+@@ -168,7 +225,7 @@ static int q36_mtp_load(Model *m) {
+             }
+             top = (int)parsed;
+         }
+-        int can = !(dmp && *dmp) && 0 < top && top < c->vocab && (m->lm_head.q || m->lm_head.w || q36_cuda_tier_drafts(m));
++        int can = !(dmp && *dmp) && 0 < top && top < c->vocab && (m->lm_head.q || m->lm_head.w || m->lm_head.gq || q36_cuda_tier_drafts(m));
+ #ifdef COLI_VULKAN
+         if (g_vk_chain || m->lm_head.vk_gone) can = 0;
+ #endif
+@@ -219,7 +276,7 @@ static int q36_mtp_load(Model *m) {
+     }
+     p->pend = falloc(D); p->on = 1;
+     if (dense) fprintf(stderr, "[mtp] the checkpoint's head: a dense MLP %d wide\n", Ish);
+-    else fprintf(stderr, "[mtp] Qwen3.6 checkpoint head: %d experts\n", E);
++    else fprintf(stderr, "[mtp] baymax v_1_35b checkpoint head: %d experts\n", E);
+     return 1;
+ }
+ 
+@@ -228,16 +285,15 @@ static int q36_mtp_load(Model *m) {
+ static int q36_mtp_kv(Model *m) {
+     Cfg *c = &m->c; Q36Mtp *p = &g_q36_mtp;
+     if (p->stride != m->max_t || !p->Kc) {
+-        size_t n = (size_t)c->kv_heads * m->max_t * c->k_head_dim, es = q36_kv_es();
+-        void *kc = calloc(n, es), *vc = calloc(n, es);
++        size_t rb = q36_kv_row_bytes(c);
++        size_t n = (size_t)c->kv_heads * m->max_t * rb;
++        void *kc = calloc(1, n), *vc = calloc(1, n);
+         if (!kc || !vc) { free(kc); free(vc); p->on = 0; return 0; }
+         if (p->Kc && p->Vc) {
+             int keep = p->stride < m->max_t ? p->stride : m->max_t;
+             for (int h = 0; h < c->kv_heads; h++) {
+-                memcpy(q36_kv_ptr(kc, (int64_t)h*m->max_t*c->k_head_dim), q36_kv_ptr(p->Kc, (int64_t)h*p->stride*c->k_head_dim),
+-                       (size_t)keep*c->k_head_dim*es);
+-                memcpy(q36_kv_ptr(vc, (int64_t)h*m->max_t*c->k_head_dim), q36_kv_ptr(p->Vc, (int64_t)h*p->stride*c->k_head_dim),
+-                       (size_t)keep*c->k_head_dim*es);
++                memcpy((uint8_t *)kc + (size_t)h*m->max_t*rb, (uint8_t *)p->Kc + (size_t)h*p->stride*rb, (size_t)keep*rb);
++                memcpy((uint8_t *)vc + (size_t)h*m->max_t*rb, (uint8_t *)p->Vc + (size_t)h*p->stride*rb, (size_t)keep*rb);
+             }
+         }
+         free(p->Kc); free(p->Vc); p->Kc = kc; p->Vc = vc; p->stride = m->max_t;
+@@ -367,9 +423,9 @@ static void q36_mtp_kv_rows(Model *m, const int *tok, const float *hid, int R, i
+         if (p->L.kn) rmsnorm_row(kh, kh, p->L.kn, kvd, c->eps);
+         if (m->mpos || m->rope_delta) { int p3[3]; mrope_at(m, pos0 + r, p3); rope_head_mrope(kh, p3, c->mrope_section, c->rotary_dim, c->theta); }
+         else rope_head_partial(kh, pos0 + r, c->rotary_dim, kvd, c->theta);
+-        size_t dst = ((size_t)h * m->max_t + pos0 + r) * kvd;
+-        q36_kv_put(p->Kc, (int64_t)dst, kh, kvd);
+-        q36_kv_put(p->Vc, (int64_t)dst, v + (int64_t)r * kvo + h * kvd, kvd);
++        size_t dst_off = ((size_t)h * m->max_t + pos0 + r) * q36_kv_row_bytes(c);
++        q36_kv_put_row(p->Kc, (int64_t)dst_off, kh, kvd);
++        q36_kv_put_row(p->Vc, (int64_t)dst_off, v + (int64_t)r * kvo + h * kvd, kvd);
+     }
+     free(cat); free(x); free(nrm); free(k); free(v);
+     p->kv_rows += (unsigned long long)R; p->kv_ms += (now_s() - t0) * 1e3;
+@@ -971,6 +1027,7 @@ static void q36_mtp_vocab_save(void) {
+     draft_vocab_totals(p->voc, &tokens, &distinct);
+     switch (draft_vocab_save(p->voc)) {
+     case DRAFT_VOCAB_SAVED:
++        p->voc->found = DRAFT_VOCAB_LOADED;
+         fprintf(stderr, "[STATS] %.0f tokens across %d distinct -> %s\n", tokens, distinct, p->voc->path);
+         break;
+     case DRAFT_VOCAB_LEFT_ALONE:
+diff --git a/c/qwen38.c b/c/qwen38.c
+index 1f1582f..4d1c0e3 100644
+--- a/c/qwen38.c
++++ b/c/qwen38.c
+@@ -2663,6 +2663,56 @@ static time_t g_q38_psd_now;
+ static Q38PsdJob g_q38_psd_job;
+ static pthread_t g_q38_psd_th;
+ static int g_q38_psd_busy;
++/* Optional hybrid P-core / E-core segmentation (Q38_CPU_SEGMENT=1): lock compute
++ * threads onto performance cores (`cpu_core`) and offload async prefix disk I/O
++ * checkpoints onto efficiency cores (`cpu_atom`). Best effort, Linux only. */
++static int q38_cpu_segment_on(void){
++    const char *e=getenv("Q38_CPU_SEGMENT");
++    return e&&*e&&atoi(e)!=0;
++}
++#if defined(__linux__) && defined(CPU_SETSIZE)
++static void q38_pin_cpuset_sysfs(const char *path, int tighten_only){
++    if(!q38_cpu_segment_on())return;
++    FILE *f=fopen(path,"r");
++    if(!f)return;
++    char buf[256];
++    if(!fgets(buf,sizeof buf,f)){fclose(f);return;}
++    fclose(f);
++    cpu_set_t set; CPU_ZERO(&set);
++    int any=0;
++    for(char *p=buf;*p;){
++        while(*p==' '||*p=='\t'||*p==','||*p=='\n'||*p=='\r')p++;
++        if(!*p)break;
++        char *end=NULL;
++        long a=strtol(p,&end,10);
++        if(end==p)break;
++        long b=a;
++        if(*end=='-'){
++            p=end+1;
++            b=strtol(p,&end,10);
++            if(b<a){long t=a;a=b;b=t;}
++        }
++        for(long c=a;c<=b;c++){
++            if(c>=0&&c<CPU_SETSIZE){CPU_SET((int)c,&set);any=1;}
++        }
++        p=end;
++    }
++    if(!any)return;
++    if(tighten_only){
++        cpu_set_t cur; CPU_ZERO(&cur);
++        if(sched_getaffinity(0,sizeof cur,&cur)==0){
++            int has_outside=0;
++            for(int c=0;c<CPU_SETSIZE;c++){
++                if(CPU_ISSET(c,&cur)&&!CPU_ISSET(c,&set)){has_outside=1;break;}
++            }
++            if(!has_outside)return;   /* Keep tighter libgomp per-core pin (e.g. 0-1). */
++        }
++    }
++    (void)sched_setaffinity(0,sizeof set,&set);
++}
++#else
++static void q38_pin_cpuset_sysfs(const char *path, int tighten_only){(void)path;(void)tighten_only;}
++#endif
+ static void *q38_psd_write(void *arg){
+     Q38PsdJob *j=(Q38PsdJob*)arg;
+     for(int i=0;i<j->count;i++){
+@@ -2686,6 +2736,10 @@ static void *q38_psd_write(void *arg){
+     fflush(stderr);
+     return NULL;
+ }
++static void *q38_psd_write_bg(void *arg){
++    q38_pin_cpuset_sysfs("/sys/devices/cpu_atom/cpus", 0);
++    return q38_psd_write(arg);
++}
+ static void q38_psd_join(void){ if(g_q38_psd_busy){pthread_join(g_q38_psd_th,NULL);g_q38_psd_busy=0;} }
+ /* A tail's rows (`n` positions from `t0`, part by part and head by head, as coli_ps_rows lays them):
+  * the MTP head's, for the positions it does not hold yet (`held` on), are zeros in the file and not
+@@ -2780,7 +2834,7 @@ static void q38_psd_flush(Model *m){
+     }
+     g_q38_psd_n=0;
+     if(!j->count)return;
+-    if(pthread_create(&g_q38_psd_th,NULL,q38_psd_write,j))q38_psd_write(j);   /* no thread: here */
++    if(pthread_create(&g_q38_psd_th,NULL,q38_psd_write_bg,j))q38_psd_write(j);   /* no thread: here */
+     else g_q38_psd_busy=1;
+ }
+ /* The deepest file of this identity that ids[0, np) starts with, floor < P < np and P within the
+@@ -3776,8 +3830,10 @@ int main(int argc, char **argv) {
+      * per-expert region (#718 measured +2.3x from the sizing alone on a
+      * 16C/32T part). OMP_NUM_THREADS wins, COLI_NO_OMP_TUNE=1 disables. Before it,
+      * the hot team (omp_tune.h), which re-runs the engine once with libgomp's settings. */
++    q38_pin_cpuset_sysfs("/sys/devices/cpu_core/cpus", 1);
+     coli_omp_hot_team(argv, "qwen38", coli_omp_env_on("COLI_CUDA") || coli_omp_env_on("COLI_METAL"));
+     coli_omp_tune_threads("qwen38");
++    q38_pin_cpuset_sysfs("/sys/devices/cpu_core/cpus", 1);
+     /* The sampler draws from libc's rand() (glibc seeds it with 1: the same sequence every run);
+      * SEED seeds it as on qwen36, mimo, inkling and deepseek_v41 (coli_env.h). */
+     { const char *seed = getenv("SEED");
+diff --git a/c/qwen38_core.h b/c/qwen38_core.h
+index 5f8d8d5..8578006 100644
+--- a/c/qwen38_core.h
++++ b/c/qwen38_core.h
+@@ -2139,7 +2139,7 @@ static void model_init_range(Model *m,const char *snap,int cap,int bits,
+     Cfg *c=&m->c; char nm[320];
+     if(g_q38_gguf){   /* the checkpoint's names map onto the GGUF's (q38_gg_name) */
+         snprintf(m->prefix,sizeof m->prefix,"model");
+-        m->expert_prefetch=0;   /* it reads safetensors ranges; the parallel batch reads the GGUF's */
++        if(q38_direct())m->expert_prefetch=0;   /* O_DIRECT bypasses page cache; buffered mode uses gguf_advise */
+     } else {
+         st_init(&m->S,snap);
+         if(st_has(&m->S,"model.language_model.embed_tokens.weight")) snprintf(m->prefix,sizeof m->prefix,"model.language_model");
+@@ -2580,9 +2580,27 @@ static inline int q38_layer_int4(const Model *m,int layer) {
+ 
+ /* Advise the kernel of the experts a route is about to miss: the int4
+  * sidecar's one record each, or the native FP8 pair and down ranges. */
++static void q38_gg_expert_tensors(Model *m,int layer,const gguf_tensor *t[3]);
++
+ static void q38_prefetch_experts(Model *m,int layer,const int *experts,int count) {
+     if(!m->expert_prefetch||!experts||count<1)return;
+     LCache *cache=&m->cache[layer];
++    if(g_q38_gguf){
++        if(q38_direct())return;
++        const gguf_tensor *t[3]; q38_gg_expert_tensors(m,layer,t);
++        const int os[3]={m->c.inter,m->c.inter,m->c.hidden};
++        const int is[3]={m->c.hidden,m->c.hidden,m->c.inter};
++        for(int index=0;index<count;index++){
++            int expert=experts[index];
++            if(expert<0||expert>=m->c.experts||cache->by_expert[expert]>=0)continue;
++            for(int k=0;k<3;k++){
++                int64_t eb=gq_row_bytes(t[k]->type,is[k])*os[k];
++                gguf_advise(q38_gg_ctx_of(t[k]),t[k],(int64_t)expert*eb,eb);
++            }
++            m->expert_prefetch_ranges+=3;
++        }
++        return;
++    }
+     if(q38_layer_int4(m,layer)){
+         for(int index=0;index<count;index++){
+             int expert=experts[index];
+diff --git a/docs/ENVIRONMENT.md b/docs/ENVIRONMENT.md
+index f083ef1..30805d3 100644
+--- a/docs/ENVIRONMENT.md
++++ b/docs/ENVIRONMENT.md
+@@ -712,6 +712,7 @@ and the CPU/GPU execution split.
+ | `COLI_DENSE_I8` | `1` (on) | Quantize resident dense matrices to per-row int8 at startup. `=0` keeps the f32 reference path for quality A/Bs. |
+ | `COLI_DENSE_IDOT` | `1` (on) | The dense trunk's GEMVs (DeltaNet projections and out_proj, attention q/k/v/o, shared expert, lm_head) quantize the activation to int8 once per call and run integer dot products (maddubs on SSSE3 and AVX2, vpdpbusd on AVX-VNNI / AVX-512 VNNI) instead of converting every int8 weight to f32. Not bit-identical to the f32 path; measured +1.0% perplexity, lm_head 12.6 to 10.2 ms/token. `=0` restores the f32-activation kernel. |
+ | `QWEN_EXPERT_ACT` | `i8` | The routed experts' activation quantized to int8 once per row (expert_ffn.h mode 1). Measured +0.1% perplexity, expert compute 22.7 to 15.9 ms/token. `=f32` restores f32 activations and the bit-identical contract with the pair kernels. |
++| `Q36_BAYMAX_HEAD` | `<model_dir>/baymax_gate.bin` | qwen36: optional path to the calibrated `BMHD` decision head evaluated in < 0.1 ms over the final-normed prompt hidden state (`POST /v1/baymax/gate`). |
+ | `Q36_GGUF_STAGE_KB` | `65536` (64 MiB) | qwen36 with a GGUF on the CUDA tier (`COLI_CUDA=1`): the loader reads only the header of each dense matrix; the tier then uploads every matrix it places from the file a range of rows at a time through one staging buffer of this many KiB (page-locked where the backend can), and the matrices it did not take are read for the CPU after the placement. A placed matrix keeps no host copy: if the CPU ever multiplies by it (a lost device, a handle turned off) it is read back from the file first. Before, every matrix was read into RAM first and kept there: Qwen3.8-27B Q4_K_M passed 19 GB of RAM during the load (out of memory on a 32 GB PC with 22 GB free); streamed, it runs in about 8 GB. A backend DLL without `coli_cuda_tensor_upload_rows` gets each matrix whole, as before. `0` reads every matrix at load, as before (the placed ones still give their rows back after the upload). |
+ | `Q36_IQ3S_CODES` | on | qwen36 with a GGUF: the dense matrices of the grid types held for the CPU in larger forms with no grid lookup: IQ3_S and IQ3_XXS as one 4-bit code a value in IQ4_XS's interleaved layout (1.25x and 1.4x their bytes), IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S and IQ1_M as planes of 2-bit levels (1.3x to 1.6x); a MoE's experts too when every expert fits in RAM with them ([gguf.md](gguf.md#what-the-engines-do-with-the-blocks)). Made at a matrix's first product on the CPU (a matrix a device holds keeps the file's rows), type by type, the most decode time saved per byte added first, while the RAM free then holds what they add and 2 GB. `0` keeps the file's rows, as `Q36_ILV16=0` does. |
+ | `Q36_CODES_GB` | the RAM free less 2 GB | qwen36: the most RAM `Q36_IQ3S_CODES`'s larger forms of the dense matrices may add, in GB (the types that save the most per byte go first). |
+@@ -760,6 +761,17 @@ and the CPU/GPU execution split.
+ | `Q36_MAXT` | conservative engine default (16384 for a Clef checkpoint, its own `max_length`) | Lower the served/context capacity; it cannot raise the model's compiled safety ceiling. |
+ | `Q36_PRELOAD` | unset (off) | `1`: fill the expert cache in the background at startup of the server. Loader threads read every expert a layer's cache has a free slot for, in file order and at low priority, while the engine already answers; they never evict, and an expert is read once (the engine waits for a load in flight, the loaders skip what the engine is reading). The bytes in the cache and every reply are the same as without it. For a cache that holds every expert of a model already in the page cache: on 2x Xeon E5-2670 a fresh server's first three replies went from 2.9, 5.3, 7.9 to 10.5, 11.3, 11.6 tok/s and the first token from 13.1 s to 1.4 s (#2882). CPU expert cache of a safetensors container only: it stays off, with a line saying so, under a GPU tier, the Metal graph, `PILOT=1` or a GGUF. |
+ | `Q36_PRELOAD_THREADS` | `4` | Loader threads of `Q36_PRELOAD=1`, 1 to 16. |
++| `Q36_DIRECT` | `0` (off) | `1`: read cold GGUF experts via `gguf_read_direct` (`O_DIRECT`), bypassing Linux page-cache double buffering under strict RAM budgets. |
++| `Q36_EVICT` | `lru` | CPU expert-cache victim selection: `freq` uses `qwen36_cache_policy.h` aging demand frequency with LRU tie-break while protecting `.pinned` experts; `lru` keeps classic LRU. |
++| `Q36_PARENT_DEATH_SIG` | `0` (off) | Linux: non-zero arms `prctl(PR_SET_PDEATHSIG, SIGKILL)` on `qwen36` and exits immediately if watched parent PID is gone. |
++| `Q36_LAYER_CAPS_FILE` | unset | Path to per-layer expert cache slot fractions (`0..1`) scaled dynamically under the active `RAM_GB` budget. |
++| `Q36_LAYER_STATS_FILE` | unset | Optional path where `qwen36` dumps per-layer hit/miss/cap counters after each turn. |
++| `Q36_MISS_DROP_W` | `0.0` (off) | Opt-in tail-expert weight threshold (`0.0..0.9`) to skip negligible cold SSD misses while retaining RAM-resident experts. |
++| `Q36_MISS_MIN_KEEP` | `4` | Minimum routed experts kept per token when `Q36_MISS_DROP_W` or `Q36_MISS_MAX_PER_TOK` is active. |
++| `Q36_MISS_MAX_PER_TOK` | `0` (unlimited) | Optional per-token cap on SSD miss fetches when tail-skipping is enabled (`0` = no fixed count limit). |
++| `Q36_PIN_FILE` | unset | Path to save/reload `HOT` expert pin map (`is_pinned`) across restarts cleanly when geometry matches. |
++| `Q36_CPU_SEGMENT` | `0` (off) | Linux hybrid CPU isolation: pins `qwen36` compute threads strictly onto performance cores (`cpu_core`) and moves `PILOT` / preload background I/O threads onto efficiency cores (`cpu_atom`). |
++| `Q38_CPU_SEGMENT` | `0` (off) | Linux hybrid CPU isolation for `qwen38`: pins compute onto `cpu_core` and async prefix writers onto `cpu_atom`. |
+ | `Q36_KV_RING` | on | A sliding-window layer (Flint, Muse Spark) keeps its K/V rows in a ring of `window + 256` rows instead of the whole context, on the host and in the Vulkan and CUDA chains' mirrors (an older CUDA library without the ring's attention keeps a mirror of the context's length): Flint's 35 sliding layers of 49 hold 769 rows each, and its cache at 32768 tokens is 2.0 GB instead of 6.6. `0` keeps every layer at the context's length (an A/B). |
+ | `Q36_KV_RING_SPARE` | `256` | The ring's rows past the window (tests: a small ring); never under 9, what a verify of eight drafts can undo. |
+ | `Q36_KV` | `f16` | qwen36's KV cache in float16: half the RAM of float32, each K and V value clamped to +-65504 and rounded to the nearest float16, the step's rows rounded before anything reads them, the Vulkan and CUDA chains rounding theirs alike (the same bits on every backend; the devices' mirrors stay float32). Float16 and not bf16: on Muse Spark's tiny oracle, whose heads' outputs are normalised, bf16 moved the teacher-forced NLL from 2.0790 to 2.2305, float16 to 2.0752. An argv run against a `.json` reference (the tiny oracles, `PPL=1`) keeps float32 unless this is set. `f32`: float32. |

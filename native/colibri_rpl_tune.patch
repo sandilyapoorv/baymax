@@ -1,0 +1,156 @@
+diff --git a/c/coli_env.h b/c/coli_env.h
+index c2336f5..c80879b 100644
+--- a/c/coli_env.h
++++ b/c/coli_env.h
+@@ -828,8 +828,8 @@ static const ColiEnvVar coli_env_table[] = {
+     {"NUCLEUS",                          CE_FLOAT , CE_COLIBRI | CE_OLMOE                           , 0             , NULL},
+     {"N_NEW",                            CE_STR   , CE_QWEN | CE_QWEN38                             , 0             , NULL},
+     {"OMP_NUM_THREADS", CE_STR, CE_COLIBRI | CE_DSV4 | CE_DSV41 | CE_GLM53 | CE_INKLING | CE_KIMI | CE_OLMOE | CE_QWEN | CE_QWEN38 | CE_MIMO | CE_LAYA | CE_GLINER, 0, NULL},
+-    {"OMP_PLACES", CE_STR, CE_GLM53 | CE_DSV41, 0, NULL},
+-    {"OMP_PROC_BIND", CE_STR, CE_GLM53 | CE_DSV41, 0, NULL},
++    {"OMP_PLACES", CE_STR, CE_GLM53 | CE_DSV41 | CE_QWEN38, 0, NULL},
++    {"OMP_PROC_BIND", CE_STR, CE_GLM53 | CE_DSV41 | CE_QWEN38, 0, NULL},
+     {"OPENAI",                           CE_STR   , CE_QWEN | CE_QWEN38                             , 0             , NULL},
+     {"ORACLE_STRICT", CE_BOOL, CE_COLIBRI, 0, NULL},
+     {"ORACLE_TF_MAX_MISMATCHES",          CE_INT   , CE_COLIBRI | CE_QWEN, 0             , NULL},
+@@ -885,6 +885,7 @@ static const ColiEnvVar coli_env_table[] = {
+     {"Q38_ACT_DUMP", CE_STR, CE_QWEN38, 0, NULL},
+     {"Q38_ACT_DUMP_LAYERS", CE_STR, CE_QWEN38, 0, NULL},
+     {"Q38_ACT_STATS", CE_STR, CE_QWEN38, 0, NULL},
++    {"Q38_CPU_SEGMENT",                  CE_BOOL  , CE_QWEN38                                      , 0             , NULL},
+     {"Q38_DIRECT",                       CE_BOOL  , CE_QWEN38                                      , 0             , NULL},
+     {"Q38_DN_GPU", CE_STR, CE_QWEN38, 0, NULL},
+     {"Q38_DRAFT_HEAD", CE_STR, CE_QWEN38, 0, NULL},
+diff --git a/c/qwen38.c b/c/qwen38.c
+index 1f1582f..4d1c0e3 100644
+--- a/c/qwen38.c
++++ b/c/qwen38.c
+@@ -2663,6 +2663,56 @@ static time_t g_q38_psd_now;
+ static Q38PsdJob g_q38_psd_job;
+ static pthread_t g_q38_psd_th;
+ static int g_q38_psd_busy;
++/* Optional hybrid P-core / E-core segmentation (Q38_CPU_SEGMENT=1): lock compute
++ * threads onto performance cores (`cpu_core`) and offload async prefix disk I/O
++ * checkpoints onto efficiency cores (`cpu_atom`). Best effort, Linux only. */
++static int q38_cpu_segment_on(void){
++    const char *e=getenv("Q38_CPU_SEGMENT");
++    return e&&*e&&atoi(e)!=0;
++}
++#if defined(__linux__) && defined(CPU_SETSIZE)
++static void q38_pin_cpuset_sysfs(const char *path, int tighten_only){
++    if(!q38_cpu_segment_on())return;
++    FILE *f=fopen(path,"r");
++    if(!f)return;
++    char buf[256];
++    if(!fgets(buf,sizeof buf,f)){fclose(f);return;}
++    fclose(f);
++    cpu_set_t set; CPU_ZERO(&set);
++    int any=0;
++    for(char *p=buf;*p;){
++        while(*p==' '||*p=='\t'||*p==','||*p=='\n'||*p=='\r')p++;
++        if(!*p)break;
++        char *end=NULL;
++        long a=strtol(p,&end,10);
++        if(end==p)break;
++        long b=a;
++        if(*end=='-'){
++            p=end+1;
++            b=strtol(p,&end,10);
++            if(b<a){long t=a;a=b;b=t;}
++        }
++        for(long c=a;c<=b;c++){
++            if(c>=0&&c<CPU_SETSIZE){CPU_SET((int)c,&set);any=1;}
++        }
++        p=end;
++    }
++    if(!any)return;
++    if(tighten_only){
++        cpu_set_t cur; CPU_ZERO(&cur);
++        if(sched_getaffinity(0,sizeof cur,&cur)==0){
++            int has_outside=0;
++            for(int c=0;c<CPU_SETSIZE;c++){
++                if(CPU_ISSET(c,&cur)&&!CPU_ISSET(c,&set)){has_outside=1;break;}
++            }
++            if(!has_outside)return;   /* Keep tighter libgomp per-core pin (e.g. 0-1). */
++        }
++    }
++    (void)sched_setaffinity(0,sizeof set,&set);
++}
++#else
++static void q38_pin_cpuset_sysfs(const char *path, int tighten_only){(void)path;(void)tighten_only;}
++#endif
+ static void *q38_psd_write(void *arg){
+     Q38PsdJob *j=(Q38PsdJob*)arg;
+     for(int i=0;i<j->count;i++){
+@@ -2686,6 +2736,10 @@ static void *q38_psd_write(void *arg){
+     fflush(stderr);
+     return NULL;
+ }
++static void *q38_psd_write_bg(void *arg){
++    q38_pin_cpuset_sysfs("/sys/devices/cpu_atom/cpus", 0);
++    return q38_psd_write(arg);
++}
+ static void q38_psd_join(void){ if(g_q38_psd_busy){pthread_join(g_q38_psd_th,NULL);g_q38_psd_busy=0;} }
+ /* A tail's rows (`n` positions from `t0`, part by part and head by head, as coli_ps_rows lays them):
+  * the MTP head's, for the positions it does not hold yet (`held` on), are zeros in the file and not
+@@ -2780,7 +2834,7 @@ static void q38_psd_flush(Model *m){
+     }
+     g_q38_psd_n=0;
+     if(!j->count)return;
+-    if(pthread_create(&g_q38_psd_th,NULL,q38_psd_write,j))q38_psd_write(j);   /* no thread: here */
++    if(pthread_create(&g_q38_psd_th,NULL,q38_psd_write_bg,j))q38_psd_write(j);   /* no thread: here */
+     else g_q38_psd_busy=1;
+ }
+ /* The deepest file of this identity that ids[0, np) starts with, floor < P < np and P within the
+@@ -3776,8 +3830,10 @@ int main(int argc, char **argv) {
+      * per-expert region (#718 measured +2.3x from the sizing alone on a
+      * 16C/32T part). OMP_NUM_THREADS wins, COLI_NO_OMP_TUNE=1 disables. Before it,
+      * the hot team (omp_tune.h), which re-runs the engine once with libgomp's settings. */
++    q38_pin_cpuset_sysfs("/sys/devices/cpu_core/cpus", 1);
+     coli_omp_hot_team(argv, "qwen38", coli_omp_env_on("COLI_CUDA") || coli_omp_env_on("COLI_METAL"));
+     coli_omp_tune_threads("qwen38");
++    q38_pin_cpuset_sysfs("/sys/devices/cpu_core/cpus", 1);
+     /* The sampler draws from libc's rand() (glibc seeds it with 1: the same sequence every run);
+      * SEED seeds it as on qwen36, mimo, inkling and deepseek_v41 (coli_env.h). */
+     { const char *seed = getenv("SEED");
+diff --git a/c/qwen38_core.h b/c/qwen38_core.h
+index 5f8d8d5..8578006 100644
+--- a/c/qwen38_core.h
++++ b/c/qwen38_core.h
+@@ -2139,7 +2139,7 @@ static void model_init_range(Model *m,const char *snap,int cap,int bits,
+     Cfg *c=&m->c; char nm[320];
+     if(g_q38_gguf){   /* the checkpoint's names map onto the GGUF's (q38_gg_name) */
+         snprintf(m->prefix,sizeof m->prefix,"model");
+-        m->expert_prefetch=0;   /* it reads safetensors ranges; the parallel batch reads the GGUF's */
++        if(q38_direct())m->expert_prefetch=0;   /* O_DIRECT bypasses page cache; buffered mode uses gguf_advise */
+     } else {
+         st_init(&m->S,snap);
+         if(st_has(&m->S,"model.language_model.embed_tokens.weight")) snprintf(m->prefix,sizeof m->prefix,"model.language_model");
+@@ -2580,9 +2580,27 @@ static inline int q38_layer_int4(const Model *m,int layer) {
+ 
+ /* Advise the kernel of the experts a route is about to miss: the int4
+  * sidecar's one record each, or the native FP8 pair and down ranges. */
++static void q38_gg_expert_tensors(Model *m,int layer,const gguf_tensor *t[3]);
++
+ static void q38_prefetch_experts(Model *m,int layer,const int *experts,int count) {
+     if(!m->expert_prefetch||!experts||count<1)return;
+     LCache *cache=&m->cache[layer];
++    if(g_q38_gguf){
++        if(q38_direct())return;
++        const gguf_tensor *t[3]; q38_gg_expert_tensors(m,layer,t);
++        const int os[3]={m->c.inter,m->c.inter,m->c.hidden};
++        const int is[3]={m->c.hidden,m->c.hidden,m->c.inter};
++        for(int index=0;index<count;index++){
++            int expert=experts[index];
++            if(expert<0||expert>=m->c.experts||cache->by_expert[expert]>=0)continue;
++            for(int k=0;k<3;k++){
++                int64_t eb=gq_row_bytes(t[k]->type,is[k])*os[k];
++                gguf_advise(q38_gg_ctx_of(t[k]),t[k],(int64_t)expert*eb,eb);
++            }
++            m->expert_prefetch_ranges+=3;
++        }
++        return;
++    }
+     if(q38_layer_int4(m,layer)){
+         for(int index=0;index<count;index++){
+             int expert=experts[index];

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LLAMA_CLI="$ROOT/llama-cpp/llama-cli"
+MODEL="$ROOT/models/jarvis-2b/Huihui-Qwen3.5-2B-abliterated.Q4_K_M.gguf"
+
+export LD_LIBRARY_PATH="$ROOT/llama-cpp${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+EXTRA_ARGS=("$@")
+if [[ $# -gt 0 && "${1#-}" == "$1" ]]; then
+  EXTRA_ARGS=(-p "$*")
+fi
+
+exec "$LLAMA_CLI" \
+  -m "$MODEL" \
+  -c 8192 \
+  -t 8 -C 0xFF --cpu-strict 1 \
+  -tb 4 -Cb 0x55 --cpu-strict-batch 1 \
+  --poll 80 \
+  -fa on \
+  --reasoning off \
+  --no-warmup \
+  "${EXTRA_ARGS[@]}"
