@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Baymax ♥ is authored and maintained by **Apoorv Sandilya** and licensed under the MIT License (`LICENSE`).
+Baymax ♥ is authored and maintained by **Apoorv Sandilya** and licensed under the Apache License 2.0 (`LICENSE`).
 
 Baymax may optionally interact with or depend on the following open-source libraries and user-installed local inference backends:
 
