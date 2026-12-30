@@ -32,3 +32,8 @@ colibri/
 Thumbs.db
 .vscode/
 .idea/
+
+native/baymax_engine/baymax_engine
+native/baymax_engine/baymax_engine_dbg
+native/baymax_engine/baymax_engine.exe
+native/baymax_engine/*.o

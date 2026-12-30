@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -78,6 +79,15 @@ class HardwareTopology:
     mem_avail_gib: float
     nvme_model: str
     compiler_tools: dict[str, bool]
+    os_name: str = "linux"
+    arch: str = "x86_64"
+    has_neon: bool = False
+    has_arm_dotprod: bool = False
+    gpu_backend: str = "none"
+    gpu_name: str = ""
+    gpu_vram_gib: float = 0.0
+    gpu_unified_memory: bool = False
+    storage_kind: str = "unknown"
 
     @property
     def is_hybrid(self) -> bool:
@@ -140,17 +150,24 @@ class HardwareTopology:
                 ("AVX-VNNI", self.has_avx_vnni),
                 ("AVX2", self.has_avx2),
                 ("FMA", self.has_fma),
+                ("NEON", self.has_neon),
+                ("DOTPROD", self.has_arm_dotprod),
             )
             if ok
         ) or "baseline"
         turbo = "enabled" if self.no_turbo == 0 else ("disabled" if self.no_turbo == 1 else "unknown")
         lines = [
+            f"OS/Arch: {self.os_name} / {self.arch}",
             f"CPU: {self.cpu_model}",
             f"Topology: {p_desc} + {e_desc} | OMP_PLACES={self.omp_places_spec}",
             f"ISA: {isa}",
             f"Power: profile={self.platform_profile} | turbo={turbo}",
             f"Memory: {self.mem_avail_gib:.1f} GiB available / {self.mem_total_gib:.1f} GiB total",
         ]
+        if self.gpu_backend != "none":
+            mem_kind = "unified" if self.gpu_unified_memory else "dedicated"
+            label = f"{self.gpu_name} ({self.gpu_backend})" if self.gpu_name else self.gpu_backend
+            lines.append(f"GPU: {label} | {self.gpu_vram_gib:.1f} GiB {mem_kind} VRAM")
         if self.nvme_model:
             lines.append(f"Storage: {self.nvme_model}")
         build_state = "ready (gcc + make present)" if self.native_build_ready else (
@@ -207,13 +224,192 @@ def _parse_meminfo(proc_root: Path) -> tuple[float, float]:
     return total_gib, avail_gib
 
 
+def _probe_gpu(os_name: str, arch: str, mem_total_gib: float) -> tuple[str, str, float, bool]:
+    """Detect GPU backend (cuda/metal/rocm/none), name, VRAM GiB, and unified memory flag."""
+    if os_name == "darwin" and arch in ("arm64", "aarch64"):
+        return ("metal", "Apple Silicon GPU", round(mem_total_gib * 0.75, 2), True)
+    if shutil.which("nvidia-smi"):
+        try:
+            proc = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                line = proc.stdout.strip().splitlines()[0]
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 2:
+                    name = parts[0]
+                    vram_mib = float(parts[1])
+                    return ("cuda", name, round(vram_mib / 1024.0, 2), False)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    if os_name == "linux":
+        drm = Path("/sys/class/drm")
+        if drm.is_dir():
+            for vram_file in sorted(drm.glob("card*/device/mem_info_vram_total")):
+                raw = _read_text(vram_file)
+                if raw.isdigit():
+                    vram_b = int(raw)
+                    if vram_b >= 256 * 1024 * 1024:
+                        return ("rocm", "AMD GPU", round(vram_b / (1024.0 ** 3), 2), False)
+    return ("none", "", 0.0, False)
+
+
+def _sysctl_str(key: str) -> str:
+    try:
+        proc = subprocess.run(["sysctl", "-n", key], check=False, capture_output=True, text=True, timeout=2.0)
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _sysctl_int(key: str) -> int:
+    raw = _sysctl_str(key)
+    return int(raw) if raw.isdigit() else 0
+
+
+def _discover_macos_topology(arch: str) -> HardwareTopology:
+    cpu_model = _sysctl_str("machdep.cpu.brand_string") or ("Apple Silicon" if arch in ("arm64", "aarch64") else "macOS CPU")
+    p_cnt = _sysctl_int("hw.perflevel0.logicalcpu") or _sysctl_int("hw.perflevel0.physicalcpu") or (os.cpu_count() or 1)
+    e_cnt = _sysctl_int("hw.perflevel1.logicalcpu") or _sysctl_int("hw.perflevel1.physicalcpu")
+    p_cpus = tuple(range(p_cnt))
+    e_cpus = tuple(range(p_cnt, p_cnt + e_cnt)) if e_cnt > 0 else ()
+    p_places = tuple((c,) for c in p_cpus)
+
+    mem_bytes = _sysctl_int("hw.memsize")
+    mem_total_gib = mem_bytes / (1024.0 ** 3) if mem_bytes > 0 else 0.0
+    mem_avail_gib = mem_total_gib * 0.75
+    try:
+        vm = subprocess.run(["vm_stat"], check=False, capture_output=True, text=True, timeout=2.0)
+        if vm.returncode == 0 and vm.stdout:
+            m_pg = re.search(r"page size of (\d+) bytes", vm.stdout)
+            page_sz = int(m_pg.group(1)) if m_pg else 16384
+            pages = 0
+            for label in ("Pages free:", "Pages inactive:", "Pages speculative:"):
+                m = re.search(rf"{re.escape(label)}\s+(\d+)\.", vm.stdout)
+                if m:
+                    pages += int(m.group(1))
+            if pages > 0:
+                mem_avail_gib = (pages * page_sz) / (1024.0 ** 3)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    gpu_backend, gpu_name, gpu_vram_gib, gpu_unified = _probe_gpu("darwin", arch, mem_total_gib)
+    is_arm = arch in ("arm64", "aarch64")
+    compiler_tools = {
+        "gcc": shutil.which("clang") is not None or shutil.which("gcc") is not None,
+        "make": shutil.which("make") is not None,
+        "glslc": shutil.which("glslc") is not None,
+        "vulkan_header": False,
+    }
+    return HardwareTopology(
+        cpu_model=cpu_model,
+        p_core_cpus=p_cpus,
+        e_core_cpus=e_cpus,
+        p_core_places=p_places,
+        has_avx_vnni=False,
+        has_avx2=False,
+        has_fma=False,
+        platform_profile="macos",
+        no_turbo=None,
+        mem_total_gib=mem_total_gib,
+        mem_avail_gib=mem_avail_gib,
+        nvme_model="Apple NVMe" if is_arm else "",
+        compiler_tools=compiler_tools,
+        os_name="darwin",
+        arch=arch,
+        has_neon=is_arm,
+        has_arm_dotprod=is_arm,
+        gpu_backend=gpu_backend,
+        gpu_name=gpu_name,
+        gpu_vram_gib=gpu_vram_gib,
+        gpu_unified_memory=gpu_unified,
+        storage_kind="nvme" if is_arm else "unknown",
+    )
+
+
+def _discover_windows_topology(arch: str) -> HardwareTopology:
+    """Discover CPU, RAM, and GPU topology on native Windows hosts."""
+    import ctypes
+
+    cpu_cnt = os.cpu_count() or 1
+    cpu_model = platform.processor() or "Windows CPU"
+    mem_total_gib = 0.0
+    mem_avail_gib = 0.0
+    try:
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        ms = _MEMORYSTATUSEX()
+        ms.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):  # type: ignore[attr-defined]
+            mem_total_gib = ms.ullTotalPhys / (1024.0 ** 3)
+            mem_avail_gib = ms.ullAvailPhys / (1024.0 ** 3)
+    except Exception:
+        pass
+
+    gpu_backend, gpu_name, gpu_vram_gib, gpu_unified = _probe_gpu("windows", arch, mem_total_gib)
+    p_cpus = tuple(range(cpu_cnt))
+    return HardwareTopology(
+        cpu_model=cpu_model,
+        p_core_cpus=p_cpus,
+        e_core_cpus=(),
+        p_core_places=tuple((c,) for c in p_cpus),
+        has_avx_vnni=False,
+        has_avx2=("amd64" in arch or "x86_64" in arch),
+        has_fma=("amd64" in arch or "x86_64" in arch),
+        platform_profile="windows",
+        no_turbo=None,
+        mem_total_gib=mem_total_gib,
+        mem_avail_gib=mem_avail_gib,
+        nvme_model="",
+        compiler_tools={
+            "gcc": shutil.which("gcc") is not None or shutil.which("cl") is not None,
+            "make": shutil.which("make") is not None or shutil.which("nmake") is not None,
+            "glslc": shutil.which("glslc") is not None,
+            "vulkan_header": False,
+        },
+        os_name="windows",
+        arch=arch,
+        has_neon=False,
+        has_arm_dotprod=False,
+        gpu_backend=gpu_backend,
+        gpu_name=gpu_name,
+        gpu_vram_gib=gpu_vram_gib,
+        gpu_unified_memory=gpu_unified,
+        storage_kind="unknown",
+    )
+
+
 def discover_topology(
     *,
     sysfs_root: Path = Path("/sys"),
     proc_root: Path = Path("/proc"),
     vulkan_header_path: Path = Path("/usr/include/vulkan/vulkan.h"),
 ) -> HardwareTopology:
-    """Inspect Linux sysfs and /proc to discover hybrid P/E core layout and capabilities."""
+    """Inspect Linux sysfs / macOS sysctl / Windows APIs to discover CPU, RAM, GPU, and storage."""
+    sys_name = platform.system().lower()
+    arch = platform.machine().lower()
+    is_live_linux_paths = (sysfs_root == Path("/sys") and proc_root == Path("/proc"))
+
+    if is_live_linux_paths and sys_name == "darwin":
+        return _discover_macos_topology(arch)
+    if is_live_linux_paths and sys_name == "windows":
+        return _discover_windows_topology(arch)
+
     p_cpus = parse_cpu_list(_read_text(sysfs_root / "devices" / "cpu_core" / "cpus"))
     e_cpus = parse_cpu_list(_read_text(sysfs_root / "devices" / "cpu_atom" / "cpus"))
 
@@ -229,6 +425,11 @@ def discover_topology(
     no_turbo_raw = _read_text(sysfs_root / "devices" / "system" / "cpu" / "intel_pstate" / "no_turbo")
     no_turbo = int(no_turbo_raw) if no_turbo_raw.isdigit() else None
     nvme_model = _read_text(sysfs_root / "block" / "nvme0n1" / "device" / "model")
+    storage_kind = "nvme" if nvme_model else "unknown"
+
+    gpu_backend, gpu_name, gpu_vram_gib, gpu_unified = (
+        _probe_gpu(sys_name, arch, mem_total_gib) if is_live_linux_paths else ("none", "", 0.0, False)
+    )
 
     compiler_tools = {cmd: (shutil.which(cmd) is not None) for cmd, _ in REQUIRED_BUILD_COMMANDS}
     compiler_tools["vulkan_header"] = vulkan_header_path.is_file()
@@ -247,6 +448,175 @@ def discover_topology(
         mem_avail_gib=mem_avail_gib,
         nvme_model=nvme_model,
         compiler_tools=compiler_tools,
+        os_name=sys_name,
+        arch=arch,
+        has_neon=("neon" in flags or "asimd" in flags),
+        has_arm_dotprod=("asimddp" in flags),
+        gpu_backend=gpu_backend,
+        gpu_name=gpu_name,
+        gpu_vram_gib=gpu_vram_gib,
+        gpu_unified_memory=gpu_unified,
+        storage_kind=storage_kind,
+    )
+
+
+MODEL_PACK_SPECS: dict[str, dict[str, Any]] = {
+    "baymax_micro_4b": {"size_gib": 2.60, "dense_gib": 2.60, "kv_per_1k_mb": 24.0, "is_moe": False},
+    "baymax_balanced_9b": {"size_gib": 5.80, "dense_gib": 5.80, "kv_per_1k_mb": 36.0, "is_moe": False},
+    "baymax_35b_ram12": {"size_gib": 11.73, "dense_gib": 2.27, "kv_per_1k_mb": 10.4, "is_moe": True},
+    "baymax_35b_q4": {"size_gib": 20.28, "dense_gib": 2.27, "kv_per_1k_mb": 10.4, "is_moe": True},
+}
+
+
+@dataclass(frozen=True)
+class PlacementPlan:
+    """Auto-tuned GPU / RAM / SSD placement plan computed from detected device specs."""
+
+    target_pack: str
+    backend: str
+    profile: str
+    model_size_gib: float
+    gpu_vram_gib: float
+    ram_gib: float
+    ssd_stream_gib: float
+    os_headroom_gib: float
+    ctx: int
+    p_threads: int
+    mtp_enabled: bool
+    mtp_drafts: int
+    direct_io: bool
+    unified_memory: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target_pack": self.target_pack,
+            "backend": self.backend,
+            "profile": self.profile,
+            "model_size_gib": round(self.model_size_gib, 2),
+            "gpu_vram_gib": round(self.gpu_vram_gib, 2),
+            "ram_gib": round(self.ram_gib, 2),
+            "ssd_stream_gib": round(self.ssd_stream_gib, 2),
+            "os_headroom_gib": round(self.os_headroom_gib, 2),
+            "ctx": self.ctx,
+            "p_threads": self.p_threads,
+            "mtp_enabled": self.mtp_enabled,
+            "mtp_drafts": self.mtp_drafts,
+            "direct_io": self.direct_io,
+            "unified_memory": self.unified_memory,
+        }
+
+    def summary_lines(self) -> list[str]:
+        tier = (
+            f"GPU={self.gpu_vram_gib:.2f} GiB ({'unified' if self.unified_memory else 'dedicated'}) | "
+            f"RAM={self.ram_gib:.2f} GiB | SSD={self.ssd_stream_gib:.2f} GiB | OS headroom={self.os_headroom_gib:.2f} GiB"
+        )
+        return [
+            f"Auto-tuned placement: pack={self.target_pack} ({self.model_size_gib:.2f} GiB) | backend={self.backend} | profile={self.profile}",
+            f"Memory split: {tier}",
+            f"Runtime: ctx={self.ctx} | threads={self.p_threads} | mtp={'on(' + str(self.mtp_drafts) + ')' if self.mtp_enabled else 'off'} | direct_io={self.direct_io}",
+        ]
+
+
+def plan_device_placement(
+    topology: HardwareTopology,
+    *,
+    target_pack: str | None = None,
+    model_size_gib: float | None = None,
+) -> PlacementPlan:
+    """Compute a safe, balanced GPU / RAM / SSD split for the given hardware topology."""
+    total_ram = max(0.0, float(topology.mem_total_gib))
+    avail_ram = max(0.0, float(topology.mem_avail_gib))
+
+    if total_ram >= 16.0:
+        headroom = 1.5
+    elif total_ram >= 12.0:
+        headroom = 1.0
+    else:
+        headroom = 0.8
+
+    usable_ram = max(0.0, total_ram - headroom)
+    if avail_ram > 0.0:
+        usable_ram = min(usable_ram, max(0.0, avail_ram - 0.8))
+
+    if target_pack is None:
+        if (not topology.gpu_unified_memory and topology.gpu_vram_gib >= 24.0) or (
+            topology.gpu_unified_memory and total_ram >= 32.0
+        ):
+            chosen = "baymax_35b_q4"
+        elif total_ram >= 14.0:
+            chosen = "baymax_35b_ram12"
+        elif total_ram >= 9.0:
+            chosen = "baymax_balanced_9b"
+        else:
+            chosen = "baymax_micro_4b"
+    else:
+        chosen = target_pack
+
+    spec = MODEL_PACK_SPECS.get(chosen, MODEL_PACK_SPECS["baymax_35b_ram12"])
+    size_gib = float(model_size_gib if model_size_gib is not None else spec["size_gib"])
+
+    gpu_alloc = 0.0
+    ram_alloc = 0.0
+    ssd_stream = 0.0
+    backend = "native_c11"
+
+    if topology.gpu_backend in ("cuda", "rocm") and not topology.gpu_unified_memory and topology.gpu_vram_gib > 0.0:
+        backend = topology.gpu_backend
+        safe_vram = max(0.0, float(topology.gpu_vram_gib) - 0.8)
+        gpu_alloc = min(size_gib, safe_vram)
+        rem = max(0.0, size_gib - gpu_alloc)
+        ram_alloc = min(rem, usable_ram)
+        ssd_stream = max(0.0, rem - ram_alloc)
+    elif topology.gpu_backend == "metal" and topology.gpu_unified_memory:
+        backend = "metal"
+        shared_pool = min(max(0.0, float(topology.gpu_vram_gib)), usable_ram if usable_ram > 0 else total_ram * 0.75)
+        gpu_alloc = min(size_gib, shared_pool)
+        ram_alloc = 0.0
+        ssd_stream = max(0.0, size_gib - gpu_alloc)
+    else:
+        backend = "native_c11" if topology.os_name == "linux" else "llama_cpp"
+        cpu_ram_cap = min(usable_ram, 12.5) if total_ram <= 16.5 else usable_ram
+        ram_alloc = min(size_gib, cpu_ram_cap)
+        ssd_stream = max(0.0, size_gib - ram_alloc)
+
+    if chosen == "baymax_35b_q4":
+        profile = "quality"
+    elif total_ram >= 14.0:
+        profile = "baymax"
+    elif total_ram >= 10.5:
+        profile = "balanced"
+    else:
+        profile = "lean"
+
+    if total_ram >= 24.0:
+        ctx = 65536
+    elif total_ram >= 14.0:
+        ctx = 32768
+    elif total_ram >= 10.0:
+        ctx = 16384
+    else:
+        ctx = 8192
+
+    p_threads = max(1, len(topology.p_core_cpus) if topology.p_core_cpus else topology.p_core_count)
+    mtp_enabled = bool(spec["is_moe"])
+    mtp_drafts = 3 if mtp_enabled else 0
+    direct_io = ssd_stream > 0.01
+
+    return PlacementPlan(
+        target_pack=chosen,
+        backend=backend,
+        profile=profile,
+        model_size_gib=round(size_gib, 2),
+        gpu_vram_gib=round(gpu_alloc, 2),
+        ram_gib=round(ram_alloc, 2),
+        ssd_stream_gib=round(ssd_stream, 2),
+        os_headroom_gib=round(headroom, 2),
+        ctx=ctx,
+        p_threads=p_threads,
+        mtp_enabled=mtp_enabled,
+        mtp_drafts=mtp_drafts,
+        direct_io=direct_io,
+        unified_memory=bool(topology.gpu_unified_memory),
     )
 
 

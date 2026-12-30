@@ -511,17 +511,25 @@ def run_onboarding_wizard(
     else:
         if chosen.hf_repo:
             con.print(f"    [cyan]Hugging Face repo:[/] {chosen.hf_repo}")
-        raw_src = ask("    Download from Hugging Face now? [y] download / paste local .gguf path / [Enter] skip: ").strip()
-        if raw_src.lower() in ("y", "yes") and chosen.hf_url:
-            dest = Path.cwd() / "models" / Path(chosen.hf_url.split("?", 1)[0]).name
-            if _download_model_with_progress(chosen.hf_url, dest, con):
-                local_model_path = str(dest.resolve())
-        elif raw_src.startswith(("http://", "https://")):
-            dest = Path.cwd() / "models" / Path(raw_src.split("?", 1)[0]).name
-            if _download_model_with_progress(raw_src, dest, con):
-                local_model_path = str(dest.resolve())
-        elif raw_src:
-            local_model_path = str(Path(raw_src).expanduser())
+        while True:
+            raw_src = ask("    Download from Hugging Face now? [y] download / paste local .gguf path / [Enter] skip: ").strip()
+            if not raw_src:
+                break
+            if raw_src.lower() in ("y", "yes") and chosen.hf_url:
+                dest = Path.cwd() / "models" / Path(chosen.hf_url.split("?", 1)[0]).name
+                if _download_model_with_progress(chosen.hf_url, dest, con):
+                    local_model_path = str(dest.resolve())
+                break
+            if raw_src.startswith(("http://", "https://")):
+                dest = Path.cwd() / "models" / Path(raw_src.split("?", 1)[0]).name
+                if _download_model_with_progress(raw_src, dest, con):
+                    local_model_path = str(dest.resolve())
+                break
+            cand = Path(raw_src).expanduser()
+            if cand.is_file() and cand.suffix.lower() == ".gguf":
+                local_model_path = str(cand.resolve())
+                break
+            con.print(f"    [yellow]'{raw_src}' is not 'y', a URL, or an existing .gguf file. Type 'y' to download or press Enter to skip.[/]")
 
     profile = UserProfile(
         user_name=user_name,

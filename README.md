@@ -2,6 +2,25 @@
 
 **Baymax ♥** is a local-first autonomous terminal coding agent powered by **Baymax Engine** (or any OpenAI-compatible local server). It ships with a 5-step first-run onboarding wizard, automatic hardware detection, realistic decode/prefill speed estimates, a 6-stage `/auto` & `/build` project orchestrator, fast per-file compiler repair, and an AST/FTS5 local code knowledge base.
 
+## One-Command Install (Linux, macOS, Windows)
+
+- **Linux / macOS (Apple Silicon & Intel):**
+  ```bash
+  git clone https://github.com/sandilyapoorv/baymax.git
+  cd baymax
+  ./install.sh
+  baymax
+  ```
+- **Windows (PowerShell or CMD):**
+  ```powershell
+  git clone https://github.com/sandilyapoorv/baymax.git
+  cd baymax
+  .\install.ps1   # or double-click install.bat
+  baymax
+  ```
+
+`baymax hardware` automatically detects your CPU topology/ISA, GPU VRAM (NVIDIA CUDA / Apple Silicon Metal / AMD ROCm), and RAM, and prints the optimal GPU / RAM / SSD split.
+
 ## Quickstart
 
 ```bash
@@ -66,4 +85,4 @@ Inside the REPL:
 
 ## License
 
-MIT License — **Baymax ♥, made by Apoorv Sandilya**. See [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+Apache License 2.0 — **Baymax ♥, made by Apoorv Sandilya**. See [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
