@@ -42,8 +42,14 @@ else
     "$ROOT/.venv/bin/python" -m pip install -e "$ROOT"
 fi
 
-# Optional fast tokenizer for clean-room C11 gateway (best-effort)
+# Optional fast tokenizer for native gateway (best-effort)
 "$ROOT/.venv/bin/python" -m pip install --quiet tokenizers >/dev/null 2>&1 || true
+
+# On macOS, ensure llama-server (Metal GPU) is available for downloaded GGUF models
+if [ "$OS" = "Darwin" ] && ! command -v llama-server >/dev/null 2>&1 && command -v brew >/dev/null 2>&1; then
+    echo "Installing llama.cpp via Homebrew for Metal GPU acceleration..."
+    brew install llama.cpp || true
+fi
 
 # 3. Build clean-room C11 baymax_engine
 if [ -d "$ROOT/native/baymax_engine" ] && command -v make >/dev/null 2>&1; then

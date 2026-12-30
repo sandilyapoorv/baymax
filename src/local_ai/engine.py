@@ -684,6 +684,7 @@ def start_engine(
     wait_s: float = 60.0,
     attached: bool = False,
     parent_pid: int | None = None,
+    model_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Start baymax_engine gateway pinned to E-cores and wait until `/health` reports ready."""
     p = paths or EnginePaths.discover()
@@ -701,6 +702,64 @@ def start_engine(
             "health": existing,
             "custom_native": state_data.get("custom_native"),
         }
+
+    if model_path:
+        gguf_path = Path(model_path).expanduser()
+        if gguf_path.is_file():
+            llama_bin = (
+                shutil.which("llama-server")
+                or (str(Path("/opt/homebrew/bin/llama-server")) if Path("/opt/homebrew/bin/llama-server").is_file() else None)
+                or (str(Path("/usr/local/bin/llama-server")) if Path("/usr/local/bin/llama-server").is_file() else None)
+                or (str(p.root / "llama-cpp" / "llama-server") if (p.root / "llama-cpp" / "llama-server").is_file() else None)
+            )
+            if not llama_bin:
+                raise FileNotFoundError(
+                    "llama-server not found. Install it on macOS with `brew install llama.cpp` "
+                    "(or install llama.cpp on Linux/Windows)."
+                )
+            p.state_dir.mkdir(parents=True, exist_ok=True)
+            cmd = [
+                llama_bin,
+                "-m", str(gguf_path),
+                "--host", host,
+                "--port", str(port),
+                "--ctx-size", str(min(profile.ctx, 16384)),
+                "--n-gpu-layers", "99",
+                "--alias", model_id,
+                "--jinja",
+            ]
+            log_handle = p.serve_log.open("a", encoding="utf-8", errors="replace")
+            log_handle.write(f"\n=== start llama-server model={gguf_path} cmd={' '.join(cmd)}\n")
+            log_handle.flush()
+            proc = subprocess.Popen(
+                cmd,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=not attached,
+            )
+            p.pid_file.write_text(str(proc.pid), encoding="utf-8")
+            p.state_file.write_text(
+                json.dumps({"pid": proc.pid, "profile": profile.name, "url": base_url, "custom_native": False, "model_path": str(gguf_path)}),
+                encoding="utf-8",
+            )
+            deadline = time.monotonic() + float(wait_s)
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    tail = p.serve_log.read_text(encoding="utf-8", errors="replace")[-1200:]
+                    raise RuntimeError(f"llama-server exited early (code {proc.returncode}). Log:\n{tail}")
+                health = probe_health(base_url, timeout_s=1.0)
+                if health is not None:
+                    return {
+                        "status": "started",
+                        "profile": profile.name,
+                        "url": base_url,
+                        "health": health,
+                        "custom_native": False,
+                        "warnings": [],
+                    }
+                time.sleep(0.25)
+            raise RuntimeError(f"Timed out waiting for llama-server at {base_url}. Check log: {p.serve_log}")
 
     if not p.model_dir.is_dir():
         raise FileNotFoundError(f"Model directory not found: {p.model_dir}")

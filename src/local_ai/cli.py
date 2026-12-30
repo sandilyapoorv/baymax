@@ -44,7 +44,7 @@ from .engine import (
     start_engine,
     stop_engine,
 )
-from .hardware import discover_topology, install_desktop_entry, pin_process_to_cpus
+from .hardware import discover_topology, install_desktop_entry, pin_process_to_cpus, plan_device_placement
 from .jarvis import (
     DEFAULT_JARVIS_HOST,
     DEFAULT_JARVIS_PORT,
@@ -190,11 +190,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _cmd_hardware(as_json: bool) -> int:
     topo = discover_topology()
+    plan = plan_device_placement(topo)
     if as_json:
         from dataclasses import asdict
-        print(json.dumps(asdict(topo), indent=2))
+        payload = asdict(topo)
+        payload["placement"] = plan.to_dict()
+        print(json.dumps(payload, indent=2))
         return 0
     for line in topo.summary_lines():
+        print(line)
+    for line in plan.summary_lines():
         print(line)
     if not topo.native_build_ready:
         pkgs = " ".join(topo.missing_dnf_packages)
@@ -819,6 +824,8 @@ def main(argv: list[str] | None = None) -> int:
                 profile_name=args.profile,
                 attached=not args.keep_daemon,
                 parent_pid=os.getpid(),
+                model_path=(profile.local_model_path or None),
+                model_id=(args.model or profile.model_id or BAYMAX_DEFAULT_MODEL_ID),
             )
             auto_started = True
             for w in res.get("warnings") or []:

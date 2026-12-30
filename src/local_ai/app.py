@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import time
+import httpx
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -1458,6 +1459,24 @@ class BaymaxTerminalApp:
                 turn_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await turn_task
+        except (httpx.ConnectError, httpx.ConnectTimeout, ConnectionError):
+            _reset_tty()
+            self._sanitize_cancelled_history(pre_turn_msg_len)
+            base_url = getattr(self.client, "base_url", "http://127.0.0.1:8000")
+            self.console.print(
+                Panel(
+                    Text(
+                        f"Cannot reach the local Baymax engine at {base_url}.\n"
+                        "It looks offline or the model has not been downloaded yet.\n\n"
+                        "Fix:\n"
+                        "  1. Run `baymax start` to start the local engine.\n"
+                        "  2. If no model is installed yet, run `baymax setup` and press `y` to download.",
+                    ),
+                    title="Engine offline",
+                    border_style="#f7768e",
+                )
+            )
+            return
         except KeyboardInterrupt:
             cancelled = True
             turn_task.cancel()
